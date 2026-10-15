@@ -160,6 +160,11 @@ def _client_da_captura() -> UfcOfficialClient:
 
     O evento 1271 não tem captura versionada (são 13 lutas), então o card servido é o da luta
     12204 sozinha -- o suficiente para provar o caminho ponta a ponta sem inventar payload.
+
+    O ``Result`` deste card não é inventado: são os valores da própria captura versionada
+    ``fight_live_12204.json``. Ele passou a ser obrigatório na SPEC 012 (objeto estrutural,
+    medido presente em 75 de 75 lutas das capturas), e repeti-lo aqui com o valor real mantém
+    o card coerente com o contrato em vez de enfraquecer o contrato para acomodar o card.
     """
     card = {
         "LiveEventDetail": {
@@ -169,7 +174,17 @@ def _client_da_captura() -> UfcOfficialClient:
             "TimeZone": "GMT+02:00",
             "Status": "Final",
             "Organization": {"OrganizationId": 1, "Name": "Ultimate Fighting Championship"},
-            "FightCard": [{"FightId": _FIGHT_ID, "Fighters": []}],
+            "FightCard": [
+                {
+                    "FightId": _FIGHT_ID,
+                    "Fighters": [],
+                    "Result": {
+                        "Method": "Decision - Unanimous",
+                        "EndingRound": 5,
+                        "EndingTime": "5:00",
+                    },
+                }
+            ],
         }
     }
 

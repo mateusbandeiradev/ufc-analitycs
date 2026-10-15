@@ -1,0 +1,281 @@
+"""Promoção de luta agendada a realizada com o desfecho da fonte oficial (SPEC 012, Sprint 01).
+
+Único módulo desta slice que toca ``Session``. Consome o DTO oficial
+(``ingestion.ufc_official.dto``) e a tradução (``ingestion.ufc_official.outcome``) e escreve
+**exclusivamente** em ``bouts``, como ``fighter_ids.py`` e ``anthropometry.py`` já fazem.
+
+Idempotência é por ESTADO, não por flag (RF-04)
+-----------------------------------------------
+Não existe coluna "já sincronizado". O gate é a própria ausência de luta ``scheduled`` no
+evento: sem nenhuma, o relatório sai vazio e o carregador **não é chamado** -- zero escrita e
+zero busca, inclusive zero quota no fallback da Sprint 02. É o mesmo princípio do descarte de
+``select_gap_events``, aplicado onde ele funciona em vez de onde ele bloqueia (foi o descarte
+antes do fetch que tornou o rerun gratuito no M6, e é ele que deixou seis eventos defasados sem
+caminho de volta).
+
+Duas fases: traduzir tudo, depois escrever (D-P7)
+-------------------------------------------------
+A tradução de **todas** as lutas casadas acontece antes de a primeira atribuição ser feita.
+É isso que torna "nenhuma luta promovida com método errado" (CA-02) uma propriedade
+**estrutural**, em vez de depender de o chamador não comitar depois de capturar a exceção --
+mesma separação ``coletar -> consolidar -> escrever`` de ``fighter_ids.py``, cujo docstring
+registra por quê: é ela que torna "estruturalmente impossível gravar um conflito".
+
+O serviço **não abre transação nem comita**: commit é do chamador (padrão de
+``run_fighter_id_backfill``).
+
+O que NÃO é tocado (D-P8)
+-------------------------
+- ``bouts.source`` **não muda**: ``source`` é a origem da LINHA, não do campo (convenção do
+  CLAUDE.md). Nada de valor composto (``"cito+ufc"``).
+- ``bout_fighters`` não é tocada: nem canto, nem estatística, nem ``source``. O granular
+  round-a-round é domínio da ADR 0007 e está fora desta slice.
+- Luta já ``completed`` é **no-op**: esta SPEC só escreve onde não há nada ("corrigir resultado
+  já persistido" está no "Fora do escopo"). O filtro por ``status == SCHEDULED`` garante isso.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from apps.bouts.enums import BoutStatus
+from apps.bouts.models import Bout, BoutFighter
+from apps.fighters.models import Fighter
+from ingestion.normalize import normalize_name
+from ingestion.ufc_official.dto import UfcOfficialEvent, UfcOfficialFight, UfcOfficialFighter
+from ingestion.ufc_official.outcome import (
+    OfficialOutcome,
+    UfcOfficialOutcomeError,
+    translate_outcome,
+)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class EventPromotionReport:
+    """O que a promoção fez -- com os diagnósticos separados, nunca num balde só.
+
+    ``without_outcome`` e ``unmatched`` são causas **diferentes** de "não promovi": a primeira é
+    luta casada cujo ``Result`` a fonte ainda não publicou, a segunda é luta agendada que não
+    existe no card da fonte (grafia divergente ou card remontado). Colapsá-las esconderia qual
+    dos dois problemas o evento tem; a Sprint 02 as soma em
+    ``EventSyncReportOut.without_outcome`` e o log nomeia cada uma.
+
+    ``official_consulted`` é o que distingue "nada a promover" de "a fonte não tinha nada", e é
+    dele que a Sprint 02 deriva ``source_used``.
+    """
+
+    promoted: tuple[int, ...]
+    without_outcome: tuple[int, ...]
+    unmatched: tuple[int, ...]
+    official_consulted: bool
+
+
+@dataclass(frozen=True)
+class _ScheduledBout:
+    """Uma luta agendada persistida, reduzida ao que o casamento precisa."""
+
+    bout_id: int
+    fighters_by_name: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _TranslatedBout:
+    """Uma luta já casada e traduzida, pronta para a escrita -- nada ainda foi atribuído.
+
+    Existe para que a fase 1 possa resolver **tudo** (inclusive o ``fighters.id`` do vencedor,
+    que é lookup, não escrita) antes de a fase 2 tocar a primeira linha. É o que torna "nenhuma
+    promoção parcial" estrutural (D-P7).
+    """
+
+    bout_id: int
+    outcome: OfficialOutcome
+    winner_id: int | None
+
+
+def promote_event_bouts(
+    session: Session,
+    event_id: int,
+    load_official: Callable[[], UfcOfficialEvent],
+) -> EventPromotionReport:
+    """Promove a ``completed`` as lutas AGENDADAS do evento que a fonte oficial já resolveu.
+
+    Grava ``method``, ``round``, ``ending_time_seconds``, ``winner_id`` e ``status``.
+
+    Idempotência é **por estado, não por flag** (RF-04): evento sem luta ``scheduled`` devolve o
+    relatório vazio com ``official_consulted=False`` e ``load_official`` **não é chamado** --
+    zero escrita e zero busca.
+
+    ``load_official`` é chamado **no máximo uma vez**, e só depois do gate de estado. Ele é
+    ``Callable`` lazy de propósito: carregamento eager poria a busca antes do gate e o CA-06
+    deixaria de ser observável.
+
+    Commit é do chamador; a tradução de **todas** as lutas acontece antes da primeira
+    atribuição, então um rótulo desconhecido no meio do card não deixa promoção parcial.
+    """
+    agendadas = _scheduled_bouts(session, event_id)
+    if not agendadas:
+        logger.info(
+            "Evento %d não tem luta agendada; nada a promover e nada buscado (RF-04).", event_id
+        )
+        return EventPromotionReport(
+            promoted=(), without_outcome=(), unmatched=(), official_consulted=False
+        )
+
+    official = load_official()
+    por_chave = _fights_by_name_key(official)
+
+    # FASE 1 -- casar e traduzir TUDO. Nenhuma atribuição acontece neste laço (D-P7).
+    traduzidas: list[_TranslatedBout] = []
+    sem_desfecho: list[int] = []
+    nao_casadas: list[int] = []
+    for persistida in agendadas:
+        da_fonte = por_chave.get(frozenset(persistida.fighters_by_name))
+        if da_fonte is None:
+            nao_casadas.append(persistida.bout_id)
+            continue
+        desfecho = translate_outcome(da_fonte)
+        if desfecho is None:
+            sem_desfecho.append(persistida.bout_id)
+            continue
+        traduzidas.append(
+            _TranslatedBout(
+                bout_id=persistida.bout_id,
+                outcome=desfecho,
+                winner_id=_persisted_winner_id(persistida, da_fonte, desfecho),
+            )
+        )
+
+    # FASE 2 -- escrever. Só se chega aqui quando toda tradução passou.
+    promovidas: list[int] = []
+    for traduzida in traduzidas:
+        luta = session.get(Bout, traduzida.bout_id)
+        if luta is None:  # pragma: no cover - a consulta da fase 1 acabou de devolvê-la
+            continue
+        luta.method = traduzida.outcome.method
+        luta.round = traduzida.outcome.round
+        luta.ending_time_seconds = traduzida.outcome.ending_time_seconds
+        luta.winner_id = traduzida.winner_id
+        luta.status = BoutStatus.COMPLETED
+        promovidas.append(traduzida.bout_id)
+
+    if nao_casadas:
+        logger.warning(
+            "Evento %d: %d luta(s) agendada(s) não existem no card da fonte oficial (%s); "
+            "grafia divergente ou card remontado -- nunca casadas no escuro.",
+            event_id,
+            len(nao_casadas),
+            nao_casadas,
+        )
+    if sem_desfecho:
+        logger.info(
+            "Evento %d: %d luta(s) casada(s) sem desfecho publicado pela fonte (%s).",
+            event_id,
+            len(sem_desfecho),
+            sem_desfecho,
+        )
+    logger.info("Evento %d: %d luta(s) promovida(s) a completed.", event_id, len(promovidas))
+
+    return EventPromotionReport(
+        promoted=tuple(promovidas),
+        without_outcome=tuple(sem_desfecho),
+        unmatched=tuple(nao_casadas),
+        official_consulted=True,
+    )
+
+
+def _scheduled_bouts(session: Session, event_id: int) -> list[_ScheduledBout]:
+    """As lutas ``scheduled`` do evento, com o nome normalizado de cada canto.
+
+    **Não reusa** ``fighter_ids._persisted_bouts_by_event`` (varre a janela inteira, sem filtro
+    de ``status``) nem ``sync_scheduled.persisted_bout_corners`` (chaveia por par de
+    ``fighter_id``, sem nome e sem ``status``): são consultas parecidas com escopos diferentes,
+    segunda ocorrência da forma, e extrair um lugar comum agora violaria a rule of three -- a
+    mesma justificativa que ``fighter_ids._fetch_payload`` já registra no próprio docstring.
+    """
+    statement = (
+        select(Bout.id, Fighter.id, Fighter.name_normalized)
+        .join(BoutFighter, BoutFighter.bout_id == Bout.id)
+        .join(Fighter, Fighter.id == BoutFighter.fighter_id)
+        .where(Bout.event_id == event_id, Bout.status == BoutStatus.SCHEDULED)
+        .order_by(Bout.id, Fighter.id)
+    )
+    por_luta: dict[int, _ScheduledBout] = {}
+    for bout_id, fighter_id, name_normalized in session.execute(statement):
+        luta = por_luta.get(bout_id)
+        if luta is None:
+            luta = _ScheduledBout(bout_id=bout_id, fighters_by_name={})
+            por_luta[bout_id] = luta
+        luta.fighters_by_name[name_normalized] = fighter_id
+    return list(por_luta.values())
+
+
+def _fights_by_name_key(official: UfcOfficialEvent) -> dict[frozenset[str], UfcOfficialFight]:
+    """Indexa o card da fonte pelo par **não-ordenado** de nomes normalizados (D-P6).
+
+    É o par que resolve o homônimo: o nome sozinho não distingue os dois ``Bruno Silva``, mas
+    (nome, adversário, evento) distingue. ``ufc_fighter_id`` **não** serve de chave aqui -- os
+    eventos defasados são justamente os que não têm ``ufc_event_id``, então o backfill de
+    identificadores nunca passou por eles.
+
+    Chave repetida **levanta**: com duas lutas respondendo pela mesma chave, qualquer escolha
+    gravaria o desfecho de uma luta na outra, e o erro seria invisível porque as duas "casaram"
+    (ADR 0005, nunca casar no escuro).
+    """
+    por_chave: dict[frozenset[str], UfcOfficialFight] = {}
+    for fight in official.fight_card:
+        chave = frozenset(_normalized_name(canto) for canto in fight.fighters)
+        if chave in por_chave:
+            raise UfcOfficialOutcomeError(
+                f"O card do evento {official.event_id} da fonte oficial tem duas lutas com o "
+                f"mesmo par de nomes ({sorted(chave)}): {por_chave[chave].fight_id} e "
+                f"{fight.fight_id}. Casar no escuro gravaria o desfecho de uma luta na outra."
+            )
+        por_chave[chave] = fight
+    return por_chave
+
+
+def _normalized_name(fighter: UfcOfficialFighter) -> str:
+    """O nome normalizado de um canto da fonte -- a mesma chave que ``fighters`` guarda."""
+    name = fighter.name
+    return normalize_name(f"{name.first_name} {name.last_name}".strip())
+
+
+def _persisted_winner_id(
+    persistida: _ScheduledBout,
+    da_fonte: UfcOfficialFight,
+    desfecho: OfficialOutcome,
+) -> int | None:
+    """Traduz o vencedor da fonte no ``fighters.id`` persistido, pelo nome normalizado.
+
+    ``None`` quando não houve vencedor (empate, no contest, luta anulada) -- e nesse caso é o
+    ``method`` que carrega a informação, porque ``BoutMethod`` não tem ``DRAW``.
+
+    Vencedor que a fonte aponta mas que não está entre os cantos persistidos **levanta**: a luta
+    casou pelo par de nomes, então o vencedor tem de ser um dos dois. Gravar ``None`` ali
+    fabricaria um empate em silêncio -- exatamente a família de defeito que esta sprint evita.
+    """
+    if desfecho.winner_fighter_id is None:
+        return None
+    vencedor = next(
+        (
+            persistida.fighters_by_name[nome]
+            for canto in da_fonte.fighters
+            if canto.fighter_id == desfecho.winner_fighter_id
+            and (nome := _normalized_name(canto)) in persistida.fighters_by_name
+        ),
+        None,
+    )
+    if vencedor is None:
+        raise UfcOfficialOutcomeError(
+            f"O vencedor {desfecho.winner_fighter_id} da fonte oficial não está entre os cantos "
+            f"persistidos da luta {persistida.bout_id} ({sorted(persistida.fighters_by_name)}); "
+            "gravar vencedor nulo aqui fabricaria um empate."
+        )
+    return vencedor

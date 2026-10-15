@@ -22,15 +22,16 @@ Campos estruturais (ausência **falha alto**)
   ``OrganizationId``), ``FightCard``. **``TimeZone`` não é estrutural**: vem nulo em eventos
   antigos de promoções fora do escopo (medido no id 380, ``Gladiator FC - Day 2``, de 2004), e
   sem ele ``local_date`` levanta em vez de cair para a data UTC.
-- Luta: ``FightId``, ``Fighters``.
+- Luta: ``FightId``, ``Fighters``, ``Result`` (o objeto; os campos **dentro** dele são
+  opcionais -- mesma assimetria de ``Outcome``).
 - Lutador: ``FighterId``, ``Name`` (objeto ``FirstName``/``LastName``/``NickName``), ``Corner``
   e ``Outcome`` (o objeto; os campos **dentro** dele são opcionais).
 
 Campos opcionais (ausência permanece **nula**, nunca zero nem sentinela)
 ------------------------------------------------------------------------
 ``TimeZone``, ``MMAId``, ``DOB``, ``Stance``, ``Height``, ``Reach``, ``Weight``,
-``NickName``, e os dois campos de dentro de ``Outcome``. Medido em 450 lutadores: ``Reach``
-falta em 50, ``MMAId`` em 69, ``DOB`` em 8, ``Stance`` em 2.
+``NickName``, os dois campos de dentro de ``Outcome`` e os três de dentro de ``Result``.
+Medido em 450 lutadores: ``Reach`` falta em 50, ``MMAId`` em 69, ``DOB`` em 8, ``Stance`` em 2.
 
 Unidades: **a unidade da borda está no nome do campo**
 ------------------------------------------------------
@@ -197,13 +198,37 @@ class UfcOfficialFighter(BaseModel):
         return corner
 
 
+class UfcOfficialResult(BaseModel):
+    """O desfecho de uma luta na fonte oficial, **cru**: rótulo, round e relógio.
+
+    O objeto é **estrutural** (presente em 75 de 75 lutas das capturas versionadas, sempre com
+    ``Method`` como primeira chave), mas os seus campos são **nulos** enquanto a luta não
+    aconteceu: ``event_live_1335`` (``Upcoming``) devolve os três como ``null`` em 13 de 13
+    lutas. Mesma assimetria de ``UfcOfficialOutcome``, e pela mesma razão: fosse o objeto
+    opcional, um rename degradaria para ``None`` e toda luta passaria a "sem desfecho" em
+    silêncio -- nenhuma seria promovida e nada acusaria o erro.
+
+    Nada é traduzido aqui. ``method_label`` é o rótulo da fonte (11 valores distintos medidos
+    em 1.355 payloads do cache) e ``ending_time`` é o relógio ``"m:ss"``; a tradução para
+    ``BoutMethod`` e a conversão a segundos vivem em ``ingestion.ufc_official.outcome``, porque
+    são domínio e não forma de payload (SPEC 012, D-P5).
+    """
+
+    model_config = _CONFIG
+
+    method_label: str | None = Field(default=None, alias="Method")
+    ending_round: int | None = Field(default=None, alias="EndingRound")
+    ending_time: str | None = Field(default=None, alias="EndingTime")
+
+
 class UfcOfficialFight(BaseModel):
-    """Uma luta: o identificador e os dois cantos. Ambos estruturais."""
+    """Uma luta: o identificador, os dois cantos e o desfecho. Os três estruturais."""
 
     model_config = _CONFIG
 
     fight_id: int = Field(alias="FightId")
     fighters: list[UfcOfficialFighter] = Field(alias="Fighters")
+    result: UfcOfficialResult = Field(alias="Result")
 
 
 class UfcOfficialOrganization(BaseModel):
@@ -371,6 +396,12 @@ class UfcOfficialStatLine(BaseModel):
         como valor plausível na comparação numérica e inventa divergência (ou concordância)
         onde não há dado. Valor que não é string também levanta -- a fonte publica relógio, e
         um número cru aqui significaria que a forma mudou.
+
+        **Não confundir com a irmã** ``ingestion.ufc_official.outcome.ending_time_to_seconds``,
+        que converte o mesmo formato ``"m:ss"`` com invariante **oposta**: este é tempo de
+        controle **acumulado na luta** e passa de 300 legitimamente (até 1500 em cinco rounds),
+        enquanto o tempo do desfecho é o instante **dentro do round** e tem teto. Quem procurar
+        "converter m:ss" vai achar as duas; usar a errada silenciaria a guarda da D-07.
         """
         if not isinstance(value, str):
             raise ValueError(f"Tempo da fonte oficial deveria ser string 'm:ss': {value!r}.")

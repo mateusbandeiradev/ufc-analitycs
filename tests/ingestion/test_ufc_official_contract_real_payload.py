@@ -31,6 +31,7 @@ from ingestion.ufc_official.dto import (
     UfcOfficialEvent,
     UfcOfficialFight,
     UfcOfficialFighter,
+    UfcOfficialResult,
     is_absent_event_payload,
     parse_event,
     parse_fight,
@@ -51,6 +52,19 @@ _UPCOMING_EVENT_ID = 1335
 # Id acima da fronteira real de eventos: a fonte responde 200 com o envelope VAZIO.
 _ABSENT_EVENT_ID = 1345
 
+# As SEIS capturas de evento **não vazias** deste diretório (o id 1345 é o envelope vazio, que
+# não tem card). A lista é explícita, e não um ``glob``, para que uma captura nova precise ser
+# considerada de propósito em vez de entrar por acidente no denominador.
+_EVENT_CAPTURE_IDS = (566, 700, 1002, 1073, 1124, 1335)
+# Lutas somadas nessas seis capturas. Medido: ``Result`` presente em 75 de 75 (SPEC 012, D-P4).
+_FIGHTS_IN_CAPTURES = 75
+# UFC 184, 7ª luta do card: ``Could Not Continue`` com ``No Contest`` nos DOIS cantos. É a
+# evidência **real** de que o rótulo ambíguo é desambiguado pelo desfecho (SPEC 012, D-P1).
+_NO_CONTEST_FIGHT_ID = 5176
+# UFC 282, luta principal: ``Decision - Split`` com ``Draw`` nos dois cantos -- o empate real
+# que fixa "empate é método de decisão com vencedor nulo" (SPEC 012, D-P3).
+_DRAW_FIGHT_ID = 10211
+
 
 def _raw(filename: str) -> dict[str, object]:
     """Lê uma captura verbatim do disco, exatamente como o CDN a devolveu."""
@@ -59,6 +73,15 @@ def _raw(filename: str) -> dict[str, object]:
 
 def _raw_event(event_id: int) -> dict[str, object]:
     return _raw(f"event_live_{event_id}.json")
+
+
+def _card_cru(event_id: int) -> list[dict[str, object]]:
+    """O ``FightCard`` **cru** de uma captura de evento, navegado de forma tipada."""
+    card = _no_caminho(_raw_event(event_id), "LiveEventDetail")["FightCard"]
+    assert isinstance(card, list)
+    for luta in card:
+        assert isinstance(luta, dict)
+    return card
 
 
 def _fight_da_captura() -> UfcOfficialFight:
@@ -194,6 +217,86 @@ def test_canto_existe_antes_do_desfecho_em_evento_futuro() -> None:
         for fighter in fight.fighters:
             assert fighter.outcome.label is None
             assert fighter.outcome.outcome_id is None
+
+
+def test_result_e_estrutural_em_todas_as_lutas_das_capturas() -> None:
+    """SPEC 012 / D-P4: ``Result`` está presente em **75 de 75** lutas das seis capturas.
+
+    É esta medição que autoriza declarar o objeto ``Result`` **estrutural** no DTO (ausência da
+    chave falha alto) com os campos **dentro** dele opcionais -- a mesma assimetria que
+    ``Outcome`` já tem. Fosse o objeto opcional, um rename degradaria para ``None`` e toda luta
+    passaria a "sem desfecho" em silêncio: a luta nunca seria promovida e nada acusaria o erro.
+    """
+    lutas = [luta for event_id in _EVENT_CAPTURE_IDS for luta in _card_cru(event_id)]
+
+    assert len(lutas) == _FIGHTS_IN_CAPTURES
+    assert all("Result" in luta for luta in lutas)
+
+
+def test_result_cru_do_endpoint_de_luta_nao_e_traduzido_nem_convertido() -> None:
+    """SPEC 012: o DTO expõe rótulo, round e relógio **crus** -- o tempo ainda é string.
+
+    A tradução para ``BoutMethod`` e a conversão de ``"m:ss"`` a segundos vivem em
+    ``ingestion.ufc_official.outcome``, porque são domínio e não forma de payload (D-P5). Se
+    esta asserção passar a ver um inteiro em ``ending_time``, a conversão migrou para a borda
+    errada -- e com ela a guarda de duração do round, que é o que impede divergência silenciosa
+    de semântica entre fontes.
+    """
+    fight = _fight_da_captura()
+
+    assert fight.result.method_label == "Submission"
+    assert fight.result.ending_round == 3
+    assert fight.result.ending_time == "2:43"
+
+
+def test_desfecho_ausente_permanece_nulo_em_evento_futuro() -> None:
+    """SPEC 012: em evento ``Upcoming`` os três campos do ``Result`` vêm **nulos**, nunca zero.
+
+    Treze de treze lutas de ``event_live_1335``. Ausência é a fonte dizendo "esta luta ainda não
+    aconteceu", e é o caso que o serviço de promoção reporta como ``without_outcome`` em vez de
+    tratar como erro. Um ``ending_round`` que viesse 0 por default seria um round plausível
+    gravado como se fosse dado real.
+    """
+    event = parse_event(_raw_event(_UPCOMING_EVENT_ID), event_id=_UPCOMING_EVENT_ID)
+
+    assert len(event.fight_card) == 13
+    for fight in event.fight_card:
+        assert fight.result.method_label is None
+        assert fight.result.ending_round is None
+        assert fight.result.ending_time is None
+
+
+def test_no_contest_real_traz_rotulo_ambiguo_com_desfecho_que_o_desambigua() -> None:
+    """SPEC 012 / D-P1: ``Could Not Continue`` **não diz** o que aconteceu; o desfecho diz.
+
+    Captura real (UFC 184, 7ª luta, ``EndingNotes`` ``"Eye Poke by Yamamoto"``): o rótulo é
+    ambíguo e os dois cantos vêm ``No Contest``. É a evidência versionada de que a tradução tem
+    de ser ``(rótulo, desfechos) -> método``, nunca rótulo sozinho -- e é por isso que o mapa de
+    ``outcome.py`` não pode ter ramo default.
+    """
+    event = parse_event(_raw_event(_LOCAL_DATE_EVENT_ID), event_id=_LOCAL_DATE_EVENT_ID)
+    fight = next(f for f in event.fight_card if f.fight_id == _NO_CONTEST_FIGHT_ID)
+
+    assert fight.result.method_label == "Could Not Continue"
+    assert fight.result.ending_round == 2
+    assert fight.result.ending_time == "2:37"
+    assert {fighter.outcome.label for fighter in fight.fighters} == {"No Contest"}
+
+
+def test_empate_real_e_decisao_com_draw_nos_dois_cantos() -> None:
+    """SPEC 012 / D-P3: o empate chega como método de **decisão** com ``Draw`` nos dois cantos.
+
+    ``BoutMethod`` não tem ``DRAW`` (ver o docstring de ``apps.bouts.enums``): empate é
+    ``method='decision'`` com ``winner_id`` nulo. Esta captura é o que torna o CA-04 demonstrado
+    em vez de afirmado -- sem nenhum ``"Win"`` entre os cantos, não há vencedor a derivar.
+    """
+    event = parse_event(_raw_event(_EVENT_ID), event_id=_EVENT_ID)
+    fight = next(f for f in event.fight_card if f.fight_id == _DRAW_FIGHT_ID)
+
+    assert fight.result.method_label == "Decision - Split"
+    assert fight.result.ending_round == 5
+    assert fight.result.ending_time == "5:00"
+    assert {fighter.outcome.label for fighter in fight.fighters} == {"Draw"}
 
 
 def test_id_inexistente_e_200_com_envelope_vazio_e_nao_404() -> None:
@@ -345,6 +448,9 @@ _PRIMEIRO_LUTADOR = "LiveEventDetail.FightCard.0.Fighters.0"
         "LiveEventDetail.FightCard.0.Fighters",
         f"{_PRIMEIRO_LUTADOR}.Corner",
         f"{_PRIMEIRO_LUTADOR}.Outcome",
+        # SPEC 012: o objeto ``Result`` é estrutural (75 de 75 lutas medidas). Os campos dentro
+        # dele são nulos em luta não realizada, mas o objeto nunca falta.
+        "LiveEventDetail.FightCard.0.Result",
     ],
 )
 def test_campo_estrutural_ausente_falha_alto(caminho: str) -> None:
@@ -368,6 +474,8 @@ def test_campo_estrutural_ausente_falha_alto(caminho: str) -> None:
         (f"{_PRIMEIRO_LUTADOR}.FighterId", "2300"),
         ("LiveEventDetail.FightCard", {"0": "nao e uma lista"}),
         ("LiveEventDetail.Name", 1124),
+        # SPEC 012: o round do desfecho é número na fonte; string aqui significa forma mudada.
+        ("LiveEventDetail.FightCard.0.Result.EndingRound", "3"),
     ],
 )
 def test_tipo_trocado_falha_alto_sem_coercao_silenciosa(caminho: str, valor: object) -> None:
@@ -433,6 +541,7 @@ def test_fixture_e_captura_crua_e_nao_forma_reconstruida() -> None:
     raw_event = _no_caminho(_raw_event(_EVENT_ID), "LiveEventDetail")
     raw_fight = _no_caminho(_raw_event(_EVENT_ID), "LiveEventDetail.FightCard.0")
     raw_fighter = _no_caminho(_raw_event(_EVENT_ID), _PRIMEIRO_LUTADOR)
+    raw_result = _no_caminho(_raw_event(_EVENT_ID), "LiveEventDetail.FightCard.0.Result")
     raw_do_endpoint_de_luta = _no_caminho(
         _raw(f"fight_live_{_BLUE_WINNER_FIGHT_ID}.json"), "LiveFightDetail"
     )
@@ -441,6 +550,12 @@ def test_fixture_e_captura_crua_e_nao_forma_reconstruida() -> None:
     assert set(raw_fight) - _aliases(UfcOfficialFight), "captura de luta suspeita de reconstrução"
     assert set(raw_fighter) - _aliases(UfcOfficialFighter), (
         "captura de canto suspeita de reconstrução"
+    )
+    # SPEC 012: a guarda vale **dentro** do ``Result`` também. A fonte publica ali o golpe, o
+    # alvo, a posição, a finalização, as notas e as súmulas dos juízes; o DTO declara três
+    # campos. Uma captura que tivesse só esses três seria indistinguível de uma inventada.
+    assert set(raw_result) - _aliases(UfcOfficialResult), (
+        "captura de desfecho suspeita de reconstrução"
     )
     # ``FightStats``/``RoundStats`` são o portão condicional da Slice 07: existem na captura e o
     # DTO desta slice deliberadamente não os declara.

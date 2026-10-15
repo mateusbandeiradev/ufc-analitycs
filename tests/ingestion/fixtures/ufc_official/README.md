@@ -197,6 +197,44 @@ A fonte devolve ~65 campos por linha de estatística (tempo por posição, acur�
 sete recortes de posição); o DTO declara 22 e o resto fica preservado na captura -- é parte do
 que o teste-guarda de verbatimidade usa como prova de que a fixture é crua.
 
+## O `Result` -- o desfecho (SPEC 012, Sprint 01)
+
+**Nenhuma captura nova foi feita nesta sprint.** O risco previsto pela sprint ("nenhuma fixture
+real tenha `Result` totalmente preenchido") não se materializou: a varredura das **75 lutas** das
+**seis** capturas de evento não vazias (566, 700, 1002, 1073, 1124, 1335) mostrou `Result`
+presente em **75 de 75**, sempre com `Method` como primeira chave. É essa medição que autoriza
+declarar o **objeto** `Result` estrutural no DTO com os **campos dentro dele** opcionais -- a
+mesma assimetria que `Outcome` já tinha.
+
+| Rótulo de `Method` | Onde está | Papel |
+|---|---|---|
+| `KO/TKO`, `Submission`, `Decision - Unanimous`, `Decision - Split` | `event_live_1124`, `event_live_1073`, `event_live_566`, `event_live_1002`, `event_live_700` | caminho feliz |
+| `Decision - Split` com `Draw`/`Draw` | `event_live_1124`, `FightId` **10211** (luta principal) | **empate real** |
+| `Could Not Continue` com `No Contest`/`No Contest` | `event_live_700`, `FightId` **5176** (7ª luta) | **no contest real** |
+| `Submission` no endpoint de luta | `fight_live_10214` (`EndingRound` 3, `EndingTime` `"2:43"`) | contrato cru do `Result` |
+| `Method`/`EndingRound`/`EndingTime` **todos nulos** | `event_live_1335` (13 de 13 lutas, `Upcoming`) e `fight_live_13017` | **ausência legítima** |
+
+O **empate** do `FightId` 10211 é o que torna o CA-04 demonstrado e não afirmado: `BoutMethod`
+não tem `DRAW`, então empate é `method='decision'` com `winner_id` nulo. O **no contest** do
+`FightId` 5176 (Salazar x Yamamoto, `EndingNotes` `"Eye Poke by Yamamoto"`, `EndingRound` 2,
+`EndingTime` `"2:37"`) é a evidência versionada de que o rótulo ambíguo **não diz** o que
+aconteceu -- é o `Outcome` dos dois cantos que o desambigua, e é por isso que a tradução é
+`(rótulo, desfechos) -> método` e não rótulo sozinho.
+
+**Os cinco rótulos sem captura** (`TKO - Doctor's Stoppage`, `Decision - Majority`, `Decision`,
+`Overturned`, `DQ`) e o `Other` são cobertos por **mutação de captura real** (`deepcopy` + troca
+do valor), o padrão já estabelecido por `_com_tipo_trocado` em
+`test_ufc_official_contract_real_payload.py`. Mutar o rótulo de uma captura crua para um valor
+que a fonte **comprovadamente publica** não é fixture inventada; inventar o payload inteiro
+seria, e foi isso que escondeu a divergência `sigStrikes` do M5 por meses.
+
+Vocabulário completo de `Method` (medido nos **1.355 payloads** de `.cache/ufc_official/`,
+11.735 lutas com `Method`, em 2026-10-15): `Decision - Unanimous` 3.929, `KO/TKO` 3.815,
+`Submission` 2.498, `Decision - Split` 1.043, `TKO - Doctor's Stoppage` 156,
+`Decision - Majority` 119, `Overturned` 73, `Could Not Continue` 50, `DQ` 35, `Other` 14,
+`Decision` 3. Nas mesmas 11.735 lutas, **zero** têm `EndingRound` ou `EndingTime` nulo: os três
+campos sempre vêm juntos. Ver `adr-0008-fonte-oficial-como-autoridade-do-desfecho`.
+
 ## Forma medida (24 eventos, 450 lutadores, sondagem de 2026-09-01)
 
 A sondagem cobriu os ids 1, 25, 60, 120, 200, 300, 400, 500, 600, 700, 750, 800, 850, 900, 950,
