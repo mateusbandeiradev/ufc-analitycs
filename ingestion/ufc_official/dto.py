@@ -261,6 +261,28 @@ class UfcOfficialOrganization(BaseModel):
     name: str = Field(alias="Name")
 
 
+class UfcOfficialLocation(BaseModel):
+    """Onde o evento acontece. Objeto **estrutural**: presente em 1.347 de 1.347 payloads.
+
+    Os campos de dentro são opcionais porque a **ausência é real e medida** (2026-10-16, nos
+    mesmos 1.347): ``State`` nulo em 181, ``Venue`` em 23, ``City`` em 4. ``Country`` nunca veio
+    nulo, e é por isso que ``location_text`` nunca sai vazio. Mesma assimetria de ``Result`` e
+    ``Outcome`` -- o objeto é estrutural, o conteúdo dele não --, e pela mesma razão: fosse o
+    objeto opcional, um rename degradaria para ``None`` e todo evento passaria a "sem local" em
+    silêncio.
+
+    ``TriCode`` e ``VenueId`` ficam de fora por ``extra="ignore"``: não têm consumidor, e índice
+    sem consulta é custo sem contrapartida.
+    """
+
+    model_config = _CONFIG
+
+    city: str | None = Field(default=None, alias="City")
+    state: str | None = Field(default=None, alias="State")
+    country: str | None = Field(default=None, alias="Country")
+    venue: str | None = Field(default=None, alias="Venue")
+
+
 class UfcOfficialEvent(BaseModel):
     """Um evento e o seu card. ``FightCard`` é estrutural -- ausência falha alto."""
 
@@ -275,6 +297,7 @@ class UfcOfficialEvent(BaseModel):
     # há data de calendário confiável -- e a ausência NÃO degrada para UTC (ver ``local_date``).
     time_zone: str | None = Field(default=None, alias="TimeZone")
     organization: UfcOfficialOrganization = Field(alias="Organization")
+    location: UfcOfficialLocation = Field(alias="Location")
     fight_card: list[UfcOfficialFight] = Field(alias="FightCard")
 
     @field_validator("time_zone")
@@ -291,6 +314,28 @@ class UfcOfficialEvent(BaseModel):
                 f"Fuso em formato inesperado na fonte oficial: {value!r}; esperado 'GMT±HH:MM'."
             )
         return value
+
+    @property
+    def location_text(self) -> str | None:
+        """``"ABHA Arena, Doha Qatar"`` -- o texto que ``events.location`` guarda.
+
+        A **forma** copia a que o acervo já tem (``"Rogers Place, Edmonton Canada"``), para que a
+        tela não mostre dois padrões no mesmo lugar. Mas o conteúdo é o da fonte oficial, e o
+        nome do país **vai divergir**: ela publica ``"USA"`` onde a Cito publica
+        ``"United States"``. Traduzir exigiria uma tabela de países nossa -- dado inventado para
+        fazer duas fontes parecerem uma --, e o projeto prefere a divergência visível.
+
+        Diferente da Cito, em que ``location_text`` vem **pronto no payload**: aqui a fonte
+        publica os campos separados, então a composição acontece uma vez, aqui, e não em cada
+        chamador. Campo nulo simplesmente não entra; ``Country`` nunca é nulo (medido), então o
+        resultado só seria ``None`` se a fonte mudasse de forma.
+        """
+        venue, cidade_pais = (
+            self.location.venue,
+            " ".join(parte for parte in (self.location.city, self.location.country) if parte),
+        )
+        partes = [parte for parte in (venue, cidade_pais) if parte]
+        return ", ".join(partes) if partes else None
 
     @property
     def local_date(self) -> date:

@@ -169,6 +169,12 @@ def _client_da_captura() -> UfcOfficialClient:
     O ``FightOrder`` segue a mesma regra: valor **1** é o da própria captura (a Imavov x Borralho
     é a luta principal). Ele passou a ser estrutural na correção da SPEC 012, medido presente,
     não-nulo e inteiro em 11.860 de 11.860 lutas dos 1.347 payloads do cache.
+
+    ``Location`` também: são os valores **reais** do evento 1271 (``Accor Arena``, Paris), e ele
+    passou a ser estrutural quando a criação de evento pelo catálogo oficial precisou dele para
+    não nascer com ``events.location`` nula -- medido presente em 1.347 de 1.347 payloads.
+    Completar o card com o valor real mantém a fixture coerente com o contrato, em vez de
+    enfraquecer o contrato para acomodar a fixture.
     """
     card = {
         "LiveEventDetail": {
@@ -178,6 +184,14 @@ def _client_da_captura() -> UfcOfficialClient:
             "TimeZone": "GMT+02:00",
             "Status": "Final",
             "Organization": {"OrganizationId": 1, "Name": "Ultimate Fighting Championship"},
+            "Location": {
+                "City": "Paris",
+                "State": "Ile-de-France",
+                "Country": "France",
+                "TriCode": "FRA",
+                "VenueId": 331,
+                "Venue": "Accor Arena",
+            },
             "FightCard": [
                 {
                     "FightId": _FIGHT_ID,

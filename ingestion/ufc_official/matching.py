@@ -111,6 +111,11 @@ class OfficialCatalogItem:
     # Quem o lê é o relatório da descoberta, para que o casamento assim apareça nomeado em vez
     # de se misturar aos demais. Default ``False`` porque a degradação é a exceção.
     local_date_from_utc: bool = False
+    # Texto do local, já composto (``UfcOfficialEvent.location_text``). O casamento **não** o lê
+    # -- quem o consome é a criação de evento (``ufc_official.event_sync``), que precisa dele
+    # para a linha nova não nascer com ``location`` nula. Opcional porque o casamento, que é o
+    # consumidor mais antigo deste item, não tem nada a ver com ele.
+    location: str | None = None
 
 
 @dataclass(frozen=True)

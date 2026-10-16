@@ -339,6 +339,7 @@ def discover_official_catalog(
                     for fighter in fight.fighters
                 ),
                 local_date_from_utc=from_utc,
+                location=event.location_text,
             )
         )
 
