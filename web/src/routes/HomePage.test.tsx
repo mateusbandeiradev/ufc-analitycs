@@ -200,6 +200,23 @@ describe("HomePage — tabela de próximos", () => {
     ).toBeInTheDocument();
   });
 
+  it("oferece a varredura de catálogo acima da tabela de próximos", async () => {
+    // A seção de próximos da Home é a mesma `EventList` da rota `/events`, e é
+    // onde o humano vê o acervo sem identificador primeiro. O gatilho é por
+    // catálogo, então aparece uma vez por tela — não por linha.
+    renderHome();
+
+    const proximos = await screen.findByRole("region", { name: /próximos/i });
+    expect(
+      await within(proximos).findByRole("button", {
+        name: /mapear catálogo/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: /mapear catálogo/i }),
+    ).toHaveLength(1);
+  });
+
   it("avisa de catálogo dessincronizado quando não há evento por vir", async () => {
     server.use(
       http.get("*/api/v1/events", () =>

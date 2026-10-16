@@ -110,3 +110,31 @@ export const CATALOG_DISCOVER_REPORT_FIXTURE: CatalogDiscoverReportOut = {
   still_unmapped: 8,
   requests_spent: 41,
 };
+
+/**
+ * Varredura que **não mapeou nada** e deixou pendência: é a forma do acervo real
+ * do humano, com três eventos por vir sem identificador na fonte (810, 812 e
+ * 813). `mapped: 0` aqui **não** autoriza "catálogo em dia" — havia o que mapear
+ * e segue havendo. É a fixture que separa os dois sentidos do contador zero, o
+ * mesmo defeito que o commit `e834215` consertou na outra metade do recibo.
+ */
+export const CATALOG_DISCOVER_REPORT_NO_GAIN_FIXTURE: CatalogDiscoverReportOut =
+  {
+    mapped: 0,
+    still_unmapped: 3,
+    requests_spent: 41,
+  };
+
+/**
+ * Varredura em catálogo já completo: nada ganhou identificador porque nada
+ * estava sem ele. É o **outro** sentido do zero, e o único em que a tela pode
+ * dizer que não havia o que mapear — `mapped` é a diferença entre os pendentes
+ * de antes e os de depois, então zero mapeado com zero pendente implica conjunto
+ * vazio desde o início.
+ */
+export const CATALOG_DISCOVER_REPORT_NOTHING_PENDING_FIXTURE: CatalogDiscoverReportOut =
+  {
+    mapped: 0,
+    still_unmapped: 0,
+    requests_spent: 12,
+  };

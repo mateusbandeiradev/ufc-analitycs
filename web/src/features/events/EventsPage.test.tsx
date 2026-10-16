@@ -227,6 +227,113 @@ describe("EventsPage — o botão de sincronizar na linha", () => {
   });
 });
 
+describe("EventsPage — a varredura de catálogo", () => {
+  it("oferece a varredura UMA vez, na seção de Próximos", async () => {
+    /*
+      A varredura é por **catálogo**: uma execução mapeia todos os eventos
+      pendentes da janela, não o evento clicado. Um gatilho por linha seria
+      mentira sobre o escopo, e dois gatilhos na mesma tela convidariam a duas
+      varreduras simultâneas de dezenas de requisições.
+
+      Ela fica em "Próximos" porque é ali que a ausência se manifesta: o botão de
+      sincronizar só aparece em linha de data já passada, então evento por vir
+      sem identificador não tinha caminho nenhum pela interface.
+    */
+    renderEventsPage();
+
+    const proximos = section(/próximos/i);
+    expect(
+      await within(proximos).findByRole("button", { name: /mapear catálogo/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(section(/realizados/i)).queryByRole("button", {
+        name: /mapear catálogo/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: /mapear catálogo/i }),
+    ).toHaveLength(1);
+  });
+
+  it("oferece a varredura também quando Próximos está vazio", async () => {
+    /*
+      O estado vazio declarava o problema e não oferecia ação nenhuma — a mesma
+      forma do defeito que fez nascer esta SPEC. Agora a ação está ali.
+
+      O que ele **não** passa a prometer: o card do próximo evento. A varredura
+      mapeia identificador em evento já persistido; se "Próximos" está vazio, ela
+      não tem como povoar a seção, e nem o recibo nem a cópia dizem que teria.
+    */
+    server.use(
+      http.get("*/api/v1/events", ({ request }) => {
+        const when = new URL(request.url).searchParams.get("when");
+        const archive = when === "upcoming" ? [] : PAST_EVENT_FIXTURES;
+        return HttpResponse.json({
+          items: archive.slice(0, 10),
+          total: archive.length,
+          limit: 10,
+          offset: 0,
+        });
+      }),
+    );
+
+    renderEventsPage();
+
+    const proximos = section(/próximos/i);
+    expect(
+      await within(proximos).findByText(/catálogo dessincronizado/i),
+    ).toBeInTheDocument();
+    expect(
+      within(proximos).getByRole("button", { name: /mapear catálogo/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("a varredura declara o que mudou de estado e NÃO refetcha as listas", async () => {
+    /*
+      Nenhum GET da SPA expõe o que a varredura escreve: `events.ufc_event_id`
+      não está em `EventOut` nem em `EventDetailOut`. Refetchar as duas seções
+      aqui devolveria o mesmo conteúdo — é o contrário do `sync`, que promove
+      luta e muda a partição past/upcoming.
+
+      A contagem não é vácuo: o recibo na tela prova que a varredura rodou e
+      concluiu entre as duas leituras do contador.
+    */
+    const user = userEvent.setup();
+    let listas = 0;
+    server.use(
+      http.get("*/api/v1/events", ({ request }) => {
+        listas += 1;
+        const when = new URL(request.url).searchParams.get("when");
+        const archive =
+          when === "upcoming" ? UPCOMING_EVENT_FIXTURES : PAST_EVENT_FIXTURES;
+        return HttpResponse.json({
+          items: archive.slice(0, 10),
+          total: archive.length,
+          limit: 10,
+          offset: 0,
+        });
+      }),
+    );
+
+    renderEventsPage();
+
+    const botao = await within(section(/próximos/i)).findByRole("button", {
+      name: /mapear catálogo/i,
+    });
+    await waitFor(() => {
+      expect(listas).toBe(2);
+    });
+    const antes = listas;
+
+    await user.click(botao);
+
+    expect(
+      await screen.findByText(/3 eventos ganharam o identificador/i),
+    ).toHaveTextContent(/8 eventos seguem sem ele/i);
+    expect(listas).toBe(antes);
+  });
+});
+
 /** Aperta o botão de sincronizar da linha do `UFC 332`. */
 async function clicarSincronizar(): Promise<{
   user: ReturnType<typeof userEvent.setup>;

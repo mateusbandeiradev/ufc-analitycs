@@ -12,6 +12,7 @@ import { Link } from "react-router";
 import type { EventOut, EventSyncReportOut } from "@/api/schema";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { CatalogDiscoverPanel } from "@/features/events/CatalogDiscoverPanel";
 import { EventSyncButton } from "@/features/events/EventSyncButton";
 import { EventSyncReportNotice } from "@/features/events/EventSyncReportNotice";
 import { isAwaitingSync, todayIsoDate } from "@/features/events/syncStatus";
@@ -81,6 +82,19 @@ export function EventList({
 
   return (
     <>
+      {/*
+        A varredura de catálogo vive acima da lista de "Próximos" e fora do ramo
+        de lista vazia: ela é a única ação possível para o evento por vir sem
+        identificador na fonte — que não tem botão de sincronizar, porque a data
+        não passou — e também é o que o estado vazio antes se limitava a
+        declarar.
+
+        É por SEÇÃO, nunca por linha: uma execução mapeia todos os pendentes da
+        janela, e dois gatilhos na mesma tela convidariam a duas varreduras
+        simultâneas de dezenas de requisições. Em "Realizados" não aparece:
+        aqueles eventos já foram sincronizados ou nunca precisarão.
+      */}
+      {variant === "upcoming" ? <CatalogDiscoverPanel /> : null}
       {/* O relatório é ANCORADO AQUI, acima da lista e FORA do ramo de lista
           vazia: no sucesso a linha migra para "Realizados" e o botão desmonta
           junto, levando consigo qualquer aviso que vivesse dentro dele — e, se a
