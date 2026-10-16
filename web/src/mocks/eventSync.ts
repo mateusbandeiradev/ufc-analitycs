@@ -52,6 +52,26 @@ export const EVENT_SYNC_REPORT_CITO_COMPLETO_FIXTURE: EventSyncReportOut = {
 };
 
 /**
+ * A oficial **acionada** e nada resolvido — a forma que o evento 805 exibe de
+ * verdade: onze lutas realizadas e uma agendada que a fonte oficial publica sob
+ * nome de ringue, num evento **sem** `cito_slug`. A luta não casa no card dela,
+ * a substituta não é acionada (DP-09), e o relatório sai com `promoted: 0`,
+ * `without_outcome: 1` e `source_used: "ufc_official"`.
+ *
+ * É a fixture que separa os dois sentidos de `promoted: 0`: aqui havia luta
+ * agendada e ela **não** foi resolvida, então nenhuma metade do recibo pode
+ * dizer que o evento está em dia. E é a prova de que `"ufc_official"` significa
+ * **acionada**, não "desfecho lido": este relatório não traz desfecho algum.
+ */
+export const EVENT_SYNC_REPORT_OFFICIAL_UNRESOLVED_FIXTURE: EventSyncReportOut =
+  {
+    promoted: 0,
+    without_outcome: 1,
+    source_used: "ufc_official",
+    quota_calls_spent: 0,
+  };
+
+/**
  * **Segundo** clique num evento parcialmente sincronizado: a luta que sobrou
  * segue agendada, então o backend consulta as fontes de novo — e gasta quota de
  * novo — mas não promove nada, porque a fonte ainda não publicou o desfecho.

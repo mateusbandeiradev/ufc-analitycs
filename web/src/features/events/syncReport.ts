@@ -42,32 +42,43 @@ export function syncErrorMessage(error: Error | null): string | null {
 }
 
 /**
- * O que o clique fez, no grão da luta. `promoted: 0` é o segundo clique: a
- * idempotência é por **estado**, então nada foi escrito nem buscado — e dizer
- * "1 luta promovida" num rerun seria mentira sobre o banco.
+ * O que o clique fez, no grão da luta.
  *
- * `without_outcome` soma dois diagnósticos que o domínio mantém separados (luta
- * casada sem desfecho publicado e luta ausente do card da fonte); o contrato
- * HTTP pede um número só, e a tela declara esse número.
+ * `promoted: 0` tem **dois** sentidos, e colapsá-los num só era o defeito: ele
+ * diz que nada foi promovido **nesta execução**, não que o evento esteja em dia.
+ * Quem distingue é `without_outcome`:
+ *
+ * - `0` — nenhuma luta ficou agendada. Como `BoutStatus` só tem `completed` e
+ *   `scheduled` (`apps/bouts/enums.py`), isso é "todas já estavam realizadas":
+ *   não havia o que promover.
+ * - `> 0` — havia luta agendada e ela **segue** agendada. Dizer "já estava
+ *   sincronizado" aqui afirma o contrário do número ao lado, na mesma tela.
+ *
+ * A frase fala de **status**, não de causa: `without_outcome` soma dois
+ * diagnósticos que a promoção mantém separados — luta casada sem desfecho
+ * publicado e luta ausente do card da fonte (`apps/events/services.py:140`) —, e
+ * o número não diz qual dos dois. "Sem desfecho na fonte" escolhia um deles, e
+ * no evento 805 é justamente o outro: a luta agendada está publicada sob nome de
+ * ringue e não casa no card. O que vale nos dois casos é que ela segue agendada.
  */
 export function syncOutcomeSentence(report: EventSyncReportOut): string {
-  const promocao =
-    report.promoted === 0
-      ? "Nenhuma luta foi promovida: o evento já estava sincronizado."
-      : report.promoted === 1
-        ? "1 luta promovida a realizada."
-        : `${String(report.promoted)} lutas promovidas a realizadas.`;
-
-  if (report.without_outcome === 0) {
-    return promocao;
-  }
-
   const pendentes =
     report.without_outcome === 1
-      ? "1 luta segue sem desfecho na fonte."
-      : `${String(report.without_outcome)} lutas seguem sem desfecho na fonte.`;
+      ? "1 luta segue agendada"
+      : `${String(report.without_outcome)} lutas seguem agendadas`;
 
-  return `${promocao} ${pendentes}`;
+  if (report.promoted === 0) {
+    return report.without_outcome === 0
+      ? "Nenhuma luta foi promovida: todas as lutas deste evento já estavam realizadas."
+      : `Nenhuma luta foi promovida: ${pendentes}.`;
+  }
+
+  const promocao =
+    report.promoted === 1
+      ? "1 luta promovida a realizada."
+      : `${String(report.promoted)} lutas promovidas a realizadas.`;
+
+  return report.without_outcome === 0 ? promocao : `${promocao} ${pendentes}.`;
 }
 
 /**
@@ -81,14 +92,21 @@ export function syncOutcomeSentence(report: EventSyncReportOut): string {
  * diferentes, e **duas delas falsas**, sobre o mesmo campo.
  *
  * O que esta função precisa saber é só o que cada valor autoriza a tela a
- * afirmar: `"none"` autoriza "não havia o que resolver" — e **não** autoriza
- * "nada foi consultado", porque a autoridade é lida em toda execução, de graça,
- * sem que isso acione fonte alguma.
+ * afirmar, e os três valores falam de **acionamento**, nunca de entrega:
+ *
+ * - `"ufc_official"` autoriza "a autoridade foi acionada" — e **não** "o
+ *   desfecho foi lido dela". O caminho que separa as duas coisas existe de
+ *   verdade: luta agendada que a oficial não resolve, em evento sem `cito_slug`,
+ *   cai em `_SEM_FALLBACK` (DP-09) e sai `"ufc_official"` com `promoted: 0`.
+ *   Quem declara entrega é `syncOutcomeSentence`, que conta as promovidas.
+ * - `"none"` autoriza "não havia o que resolver" — e **não** autoriza "nada foi
+ *   consultado", porque a autoridade é lida em toda execução, de graça, sem que
+ *   isso acione fonte alguma.
  */
 export function syncCostSentence(report: EventSyncReportOut): string {
   switch (report.source_used) {
     case "ufc_official":
-      return "Desfecho lido da fonte oficial da UFC, sem gastar quota.";
+      return "A fonte oficial da UFC foi acionada, sem gastar quota.";
     case "cito":
       return report.quota_calls_spent === 1
         ? "A Cito foi acionada: 1 chamada de quota gasta."

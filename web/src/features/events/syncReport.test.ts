@@ -14,6 +14,7 @@ import {
   EVENT_SYNC_REPORT_CITO_FIXTURE,
   EVENT_SYNC_REPORT_FIXTURE,
   EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE,
+  EVENT_SYNC_REPORT_OFFICIAL_UNRESOLVED_FIXTURE,
 } from "@/mocks/eventSync";
 import { FRESH_FEATURES, STALE_FEATURES } from "@/mocks/fighters";
 
@@ -150,29 +151,87 @@ describe("syncOutcomeSentence — o que o clique fez", () => {
     );
   });
 
-  it("declara as lutas que a fonte não tinha, somadas à promoção", () => {
+  /*
+    `promoted: 0` tem DOIS sentidos, e a frase não pode colapsá-los.
+
+    Um é "não havia o que promover": com `without_outcome: 0` nenhuma luta ficou
+    agendada, e `BoutStatus` só tem dois valores (`completed`/`scheduled`), então
+    todas as lutas do evento estão realizadas. O outro é "havia, e não se
+    conseguiu": `without_outcome > 0` conta exatamente as lutas que a promoção
+    deixou agendadas.
+
+    O que o payload sustenta é o número, não a causa: `without_outcome` **soma**
+    "a fonte não tinha o desfecho" e "a luta não casou no card"
+    (`apps/events/services.py:140`). Por isso a frase fala de STATUS ("segue
+    agendada"), que é o que o número significa nos dois casos, e não atribui a
+    pendência à fonte.
+  */
+  it("distingue os dois sentidos de zero promovidas pelo `without_outcome`", () => {
+    const emDia = syncOutcomeSentence(EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE);
+    const pendente = syncOutcomeSentence(
+      EVENT_SYNC_REPORT_OFFICIAL_UNRESOLVED_FIXTURE,
+    );
+
+    expect(emDia).not.toBe(pendente);
+    expect(emDia).toMatch(/já estavam realizadas/i);
+    expect(pendente).toMatch(/1 luta segue agendada/i);
+    // O defeito: "zero promovidas" virava "o evento já estava sincronizado"
+    // mesmo com luta pendente. A inferência não se sustenta -- zero promovidas
+    // é sobre ESTA execução, não sobre o estado do evento.
+    expect(pendente).not.toMatch(/já estav|sincronizad|em dia/i);
+  });
+
+  it("declara as lutas que seguem agendadas, somadas à promoção", () => {
     const frase = syncOutcomeSentence(EVENT_SYNC_REPORT_CITO_FIXTURE);
 
     expect(frase).toMatch(/1 luta promovida a realizada/i);
-    expect(frase).toMatch(/1 luta segue sem desfecho/i);
+    expect(frase).toMatch(/1 luta segue agendada/i);
+    // A causa da pendência é a soma de dois diagnósticos que o número não
+    // separa: afirmar "sem desfecho na fonte" escolhe um deles, e no evento 805
+    // é o outro (a luta não casa no card, publicada sob nome de ringue).
+    expect(frase).not.toMatch(/na fonte|não publicou/i);
   });
 
-  it("pluraliza as lutas sem desfecho", () => {
+  it("pluraliza as lutas que seguem agendadas", () => {
     expect(
       syncOutcomeSentence({
         ...EVENT_SYNC_REPORT_CITO_FIXTURE,
         without_outcome: 2,
       }),
-    ).toMatch(/2 lutas seguem sem desfecho/i);
+    ).toMatch(/2 lutas seguem agendadas/i);
   });
 });
 
 describe("syncCostSentence — o custo declarado", () => {
-  it("declara zero quota no caminho da fonte oficial", () => {
+  /*
+    `"ufc_official"` diz que a autoridade foi **acionada** -- havia luta
+    agendada que ela tentaria resolver --, e NÃO que ela entregou desfecho. A
+    definição publicada é explícita nisso
+    (`apps/events/services.py:SOURCE_USED_DESCRIPTION`), e o caminho que a
+    separa existe de verdade: luta agendada que a oficial não resolve, em evento
+    sem `cito_slug`, cai em `_SEM_FALLBACK` e sai `"ufc_official"` com
+    `promoted: 0`.
+
+    Quem declara entrega é a frase do desfecho, que conta as lutas promovidas.
+    Esta frase declara a FONTE acionada e o CUSTO -- nada além.
+  */
+  it("diz que a oficial foi acionada e quanto custou, sem afirmar entrega de desfecho", () => {
     const frase = syncCostSentence(EVENT_SYNC_REPORT_FIXTURE);
 
     expect(frase).toMatch(/fonte oficial/i);
+    expect(frase).toMatch(/acionada/i);
     expect(frase).toMatch(/sem gastar quota/i);
+    // Os verbos de entrega afirmam que o desfecho veio -- e o MESMO
+    // `source_used` aparece em relatório que não promoveu nada.
+    expect(frase).not.toMatch(/lid[oa]|leu|trouxe|obtid[oa]|entreg/i);
+  });
+
+  it("não muda de afirmação quando a oficial foi acionada e não resolveu nada", () => {
+    // Mesmo `source_used`, relatório oposto: a frase do custo tem de valer nos
+    // dois, porque o campo não fala de desfecho nenhum.
+    expect(
+      syncCostSentence(EVENT_SYNC_REPORT_OFFICIAL_UNRESOLVED_FIXTURE),
+    ).toBe(syncCostSentence(EVENT_SYNC_REPORT_FIXTURE));
   });
 
   it("nomeia a Cito e o número de chamadas no fallback", () => {
@@ -244,6 +303,49 @@ describe("syncCostSentence — o custo declarado", () => {
     expect(syncCostSentence(EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE)).toMatch(
       /acionada/i,
     );
+  });
+});
+
+/*
+  A JUNTA das duas frases, que é onde o defeito morava.
+
+  O recibo (`EventSyncReportNotice`) renderiza as duas uma embaixo da outra, e
+  cada metade parecia razoável sozinha: "nenhuma luta foi promovida: o evento já
+  estava sincronizado" + "1 luta segue sem desfecho na fonte". Juntas, a primeira
+  afirma o contrário da segunda -- e nenhum teste de frase isolada veria isso.
+
+  É o terceiro defeito desta linhagem na SPEC 012: a tela afirmando ao humano,
+  em português, algo que o dado não sustenta. Os dois anteriores eram uma palavra
+  errada; este é uma INFERÊNCIA errada, e inferência só aparece na junta.
+*/
+describe("o recibo inteiro — as duas frases não podem se contradizer", () => {
+  it("não diz que o evento está em dia no mesmo recibo em que declara luta pendente", () => {
+    const relatorio = EVENT_SYNC_REPORT_OFFICIAL_UNRESOLVED_FIXTURE;
+    const recibo = [
+      syncOutcomeSentence(relatorio),
+      syncCostSentence(relatorio),
+    ].join(" ");
+
+    expect(recibo).toMatch(/nenhuma luta foi promovida/i);
+    expect(recibo).toMatch(/1 luta segue agendada/i);
+    // Nenhuma das metades pode afirmar sincronia, nem entrega de desfecho:
+    // havia luta agendada, a oficial foi acionada e ela segue agendada.
+    expect(recibo).not.toMatch(/sincronizad|em dia|já estavam realizadas/i);
+    expect(recibo).not.toMatch(/lid[oa]|leu|trouxe|obtid[oa]|entreg/i);
+  });
+
+  it("afirma sincronia só quando o próprio payload a sustenta", () => {
+    // `promoted: 0` com `without_outcome: 0`: nada ficou agendado, então aqui a
+    // afirmação de que não havia o que promover é fato, não inferência.
+    const relatorio = EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE;
+    const recibo = [
+      syncOutcomeSentence(relatorio),
+      syncCostSentence(relatorio),
+    ].join(" ");
+
+    expect(recibo).toMatch(/já estavam realizadas/i);
+    expect(recibo).toMatch(/não havia luta agendada/i);
+    expect(recibo).not.toMatch(/segue agendada|seguem agendadas/i);
   });
 });
 
