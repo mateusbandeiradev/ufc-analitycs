@@ -742,6 +742,66 @@ def test_escopo_ignora_evento_sem_ufc_event_id(db_session: Session) -> None:
     assert select_events_missing_granular(db_session) == []
 
 
+def test_escopo_pega_evento_parcialmente_preenchido(db_session: Session) -> None:
+    """O defeito que o escopo tinha e o gate não tinha: UMA luta vazia entre lutas cheias.
+
+    Encontrado rodando, em dado real, depois da primeira execução: no evento 805 o humano alinhou
+    a identidade de um lutador (``Valesca Machado`` é ``Tina Black``, nome de ringue nas duas
+    fontes), a luta 8982 foi promovida a ``completed`` e ficou com **zero** estatística num evento
+    que já tinha as outras onze preenchidas -- e a execução seguinte reportou "eventos
+    processados=0".
+
+    A pergunta velha era *"este **evento** tem nenhum total?"*: existência, no grão do evento. A
+    que importa é *"este evento tem alguma **luta** realizada sem nenhum total?"*. É o **quarto**
+    portão desta linhagem, e o primeiro que nasceu de uma correção dos três anteriores.
+
+    O vermelho tem de vir de um evento **parcialmente** preenchido: um evento totalmente vazio
+    já passava pelo predicado antigo, e usá-lo não distinguiria os dois.
+    """
+    evento = _seed_evento(db_session)
+    bout_ids = _seed_lutas(db_session, evento, fight_ids=[_REAL_FIGHT_ID, 10212])
+    # Enche só a 10214: a outra luta recebe a captura real de granular vazio e fica intacta.
+    sync_event_granular(
+        db_session,
+        evento.id,
+        _oficial(),
+        _Buscador(
+            lambda fight_id: _granular(fight_id) if fight_id == _REAL_FIGHT_ID else _vazio(fight_id)
+        ),
+    )
+    cheia = _cantos(db_session, bout_ids[_REAL_FIGHT_ID])[normalize_name(_RED_NAME)]
+    vazia = _cantos(db_session, bout_ids[10212])
+    assert cheia.sig_strikes_landed == 35
+    assert all(canto.sig_strikes_landed is None for canto in vazia.values())
+
+    assert [alvo.id for alvo in select_events_missing_granular(db_session)] == [evento.id]
+
+
+def test_escopo_ignora_luta_com_totais_e_sem_round_a_round(db_session: Session) -> None:
+    """A população da **migração** fica fora, e é ela que mantém o escopo fechado.
+
+    Medido no acervo em 2026-10-16: **6.911** lutas realizadas têm os totais e **zero** linhas de
+    ``bout_fighter_rounds`` -- é o acervo de trinta anos da era Kaggle/Cito. Elas **têm** total,
+    então o predicado novo não as alcança, e isso é deliberado: encher o round-a-round delas é a
+    migração que a ADR 0007 põe fora do escopo, decisão do humano e não efeito colateral de uma
+    correção.
+
+    É esta guarda que distingue o conserto certo do conserto largo. "Evento com alguma luta que o
+    gate considera incompleta" pareceria a correção natural e abriria as 6.911 de uma vez.
+    """
+    evento = _seed_evento(db_session)
+    bout_ids = _seed_lutas(db_session, evento, fight_ids=[_REAL_FIGHT_ID])
+    sync_event_granular(db_session, evento.id, _oficial(), _Buscador())
+    for canto in _cantos(db_session, bout_ids[_REAL_FIGHT_ID]).values():
+        for linha in _rounds(db_session, canto.id):
+            db_session.delete(linha)
+    db_session.flush()
+    # O estado da migração: 22 totais presentes, zero round-a-round.
+    assert incomplete_bouts(db_session, evento.id)  # o GATE a vê, e é o certo
+
+    assert select_events_missing_granular(db_session) == []  # o ESCOPO não, e é o certo
+
+
 def test_escopo_ignora_evento_anterior_a_janela_da_fonte(db_session: Session) -> None:
     """A janela de 2010-03-21 vale aqui como em todo o M7 (RF-03), e é limitação de fonte.
 

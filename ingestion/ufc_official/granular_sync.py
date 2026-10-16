@@ -11,9 +11,9 @@ SPEC 008 e ``ingestion.ufc_official.granular_measurement`` **mede** o granular d
 próprio docstring que nunca escreve. Quem escrevia era só a Cito
 (``upsert_bout_fighter_totals`` no ``gap_sync`` e ``upsert_bout_fighter_rounds`` no
 ``backfill_rounds``), e o portão dela (``select_gap_events``) descarta evento já persistido --
-descarte que é o que
-torna o rerun gratuito em quota (CA-04 do M6) e, ao mesmo tempo, o que deixou estes seis eventos
-sem rota de volta. Este módulo não mexe naquele portão: dá escritor ao caminho da **autoridade**.
+descarte que é o que torna o rerun gratuito em quota (CA-04 do M6) e, ao mesmo tempo, o que
+deixou estes seis eventos sem rota de volta. Este módulo não mexe naquele portão: dá escritor ao
+caminho da **autoridade**.
 
 Autoridade, não substituta (ADR 0007)
 -------------------------------------
@@ -30,19 +30,27 @@ Este módulo **não importa nada de** ``ingestion.cito`` -- propriedade que o
 endpoint de luta por luta incompleta, todas gratuitas. Sem ``CallBudget``, sem
 ``--confirmar-gasto-de-quota``: a ausência do gate é deliberada, como em todo o pacote.
 
-Em que o gate está chaveado -- a pergunta que importa
------------------------------------------------------
-Esta sessão fechou um padrão de três, e os três são o mesmo erro: ``get_or_fetch`` perguntava
-"tenho **arquivo**?" quando a necessidade era "tenho **registro definitivo**?";
+Em que os dois portões estão chaveados -- a pergunta que importa
+----------------------------------------------------------------
+Esta sessão fechou um padrão de **quatro**, e os quatro são o mesmo erro: ``get_or_fetch``
+perguntava "tenho **arquivo**?" quando a necessidade era "tenho **registro definitivo**?";
 ``promote_event_bouts`` perguntava "a **linha** existe?" quando a necessidade era "o **card** está
 completo?"; ``select_gap_events`` pergunta "**conheço** o evento?" quando a necessidade é "tenho
-os **dados** do evento?". Sempre um portão chaveado em **existência** quando a necessidade é
-**completude**.
+os **dados** do evento?"; e o quarto nasceu **aqui dentro**, na primeira versão de
+``select_events_missing_granular``, que perguntava "este **evento** tem algum total?" quando a
+necessidade é "toda luta realizada tem o seu?" (ver o docstring dela). Sempre um portão chaveado
+em **existência** quando a necessidade é **completude** -- inclusive dentro da correção dos
+outros três.
 
-O gate daqui é chaveado em completude, e em completude dos **22 campos**: um canto está completo
-quando tem round-a-round **e** nenhum dos 22 totais nulo (``incomplete_bouts``). Um gate que
-perguntasse "esta luta tem alguma estatística?" veria os totais e deixaria o round-a-round fora
-para sempre -- que é exatamente o grão de onde saem as features do M5.
+Os dois portões deste módulo, e os trabalhos diferentes que fazem:
+
+- **gate**, por luta (``incomplete_bouts``): o canto tem round-a-round **e** nenhum dos 22 totais
+  nulo? Um gate que perguntasse "esta luta tem alguma estatística?" veria os totais e deixaria o
+  round-a-round fora para sempre -- que é exatamente o grão de onde saem as features do M5.
+- **escopo**, por evento (``select_events_missing_granular``): este evento tem alguma luta
+  realizada sem **nenhum** total? É o escopo do defeito, mais estreito que o gate de propósito --
+  o que o separa da **migração** da ADR 0007 (6.911 lutas com total e sem round-a-round) é
+  justamente o "nenhum".
 
 O que este módulo NÃO faz
 -------------------------
@@ -87,9 +95,11 @@ from __future__ import annotations
 
 import argparse
 import logging
+import operator
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import reduce
 from pathlib import Path
 
 from sqlalchemy import func, select
@@ -453,37 +463,73 @@ def _log_report(report: GranularSyncReport, incompletas: int) -> None:
 
 
 def select_events_missing_granular(session: Session) -> list[Event]:
-    """Os eventos do **defeito medido**: luta realizada, desfecho promovido e zero estatística.
+    """Os eventos do defeito medido: com **alguma luta realizada sem nenhum total**.
 
-    Medido no acervo inteiro em 2026-10-16: são **seis** (802 a 807), e não há população oculta.
-    O critério é "nenhum total de ``bout_fighters`` entre as lutas realizadas do evento" --
-    deliberadamente **não** é "alguma luta sem round-a-round", que seria o acervo de trinta anos
-    inteiro e é a **migração** da ADR 0007, que a própria ADR põe fora do escopo ("a migração dos
-    dados já persistidos está fora do escopo da SPEC 008"). Para qualquer outro evento existe o
-    caminho explícito (``event_ids``), que é intenção humana.
+    O grão da pergunta é a **luta**, e isso foi corrigido em 2026-10-16 depois de o defeito
+    aparecer rodando. A primeira versão perguntava *"este **evento** tem nenhum total?"* -- e um
+    evento que acabou de receber granular sai dessa condição **com uma luta vazia dentro**. Foi o
+    que aconteceu no evento 805: o humano alinhou a identidade de uma lutadora, a luta 8982 foi
+    promovida a ``completed`` depois da primeira execução, e a execução seguinte reportou "eventos
+    processados=0" com a luta vazia no banco.
 
-    Dois filtros acompanham, e os dois são sobre a capacidade de agir:
+    Era o **quarto** portão desta linhagem, e o mais irônico: chaveado em **existência** (o evento
+    tem algum total?) onde a necessidade é **completude** (toda luta realizada tem o seu?). Os
+    três anteriores -- ``get_or_fetch`` ("tenho arquivo?"), ``promote_event_bouts`` ("a linha
+    existe?") e ``select_gap_events`` ("conheço o evento?") -- são o mesmo erro, e este nasceu
+    dentro da correção deles.
 
-    - ``ufc_event_id`` preenchido -- sem ele não há como localizar o evento na fonte, e inventar
-      o identificador seria casar no escuro (é o estado dos eventos 810 e 812, medidos);
-    - ``date >= OFFICIAL_WINDOW_START`` -- antes de 2010-03-21 as três linhagens trazem o mesmo
+    O que **continua** fora, e é o que mantém o escopo fechado
+    ----------------------------------------------------------
+    "Luta realizada sem **nenhum** total" não é "luta incompleta". Medido no acervo em 2026-10-16:
+    **6.911** lutas realizadas têm os totais e **zero** linhas de ``bout_fighter_rounds`` -- é o
+    acervo das eras Kaggle e Cito. Elas têm total, então este predicado não as alcança, e isso é
+    deliberado: encher o round-a-round delas é a **migração** que a ADR 0007 põe fora do escopo
+    ("a migração dos dados já persistidos está fora do escopo da SPEC 008"), decisão do humano.
+    "Evento com alguma luta que o gate considera incompleta" pareceria a correção natural e
+    abriria as 6.911 de uma vez. O gate por luta (``incomplete_bouts``) é mais largo de propósito,
+    porque opera **dentro** de um evento que já foi escolhido -- inclusive por ``event_ids``, que
+    é intenção humana explícita.
+
+    O predicado conta os **22** campos, não um campo-sentinela: ``MEASURED_FIELDS`` é a mesma
+    lista que o gate e o escritor usam, então não há um terceiro lugar para divergir. Medido em
+    2026-10-16, a formulação exata e a sonda por ``sig_strikes_landed`` **coincidem** no acervo
+    (28 lutas, diferença vazia nos dois sentidos); a exata é a escolhida porque é a que a frase
+    "sem nenhum total" quer dizer, e porque uma luta com 1 dos 22 preenchidos existir um dia é
+    questão de tempo (o backfill da Cito preenche só ``reversals`` e o tempo de controle).
+
+    Dois filtros acompanham, e os dois são sobre a **capacidade de agir** -- não sobre o defeito:
+
+    - ``ufc_event_id`` preenchido: sem ele não há como localizar o evento na fonte, e inventar o
+      identificador seria casar no escuro. **Exclui 13 dos 14** eventos com luta vazia hoje,
+      incluindo o 765 (2025-11-22, 6 lutas), que está dentro da janela e é lacuna real -- rodar
+      ``ingestion.ufc_official.discovery`` (gratuito) o traz para o escopo.
+    - ``date >= OFFICIAL_WINDOW_START``: antes de 2010-03-21 as três linhagens trazem o mesmo
       canto fabricado (ADR 0006) e a concordância do granular nunca foi medida ali (consequência
       declarada da ADR 0007). Limitação de fonte, nunca parâmetro de tuning.
 
     Ordem cronológica estável (``date``, ``id``), para que a execução seja determinística.
     """
-    totais = func.count(BoutFighter.sig_strikes_landed)
+    # Soma das 22 contagens: ``0`` significa "nenhum canto desta luta tem nenhum dos 22 totais".
+    # ``func.count`` ignora nulo, então a soma é exatamente o número de valores presentes.
+    totais_presentes = reduce(
+        operator.add, (func.count(getattr(BoutFighter, field)) for field in MEASURED_FIELDS)
+    )
+    lutas_vazias = (
+        select(Bout.event_id.label("event_id"))
+        .join(BoutFighter, BoutFighter.bout_id == Bout.id)
+        .where(Bout.status == BoutStatus.COMPLETED)
+        .group_by(Bout.id)
+        .having(totais_presentes == 0)
+        .subquery()
+    )
     rows = session.execute(
         select(Event)
-        .join(Bout, Bout.event_id == Event.id)
-        .join(BoutFighter, BoutFighter.bout_id == Bout.id)
+        .join(lutas_vazias, lutas_vazias.c.event_id == Event.id)
         .where(
-            Bout.status == BoutStatus.COMPLETED,
             Event.ufc_event_id.is_not(None),
             Event.date >= OFFICIAL_WINDOW_START,
         )
         .group_by(Event.id)
-        .having(totais == 0)
         .order_by(Event.date, Event.id)
     ).scalars()
     return list(rows)
