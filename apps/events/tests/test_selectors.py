@@ -585,7 +585,6 @@ def test_summarize_event_bouts_card_misto_conta_so_as_realizadas(db_session: Ses
 def test_summarize_event_bouts_realizada_sem_metodo_fica_fora_e_avisa(
     db_session: Session,
     caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Luta ``completed`` com ``method`` nulo fica fora de tudo e gera aviso no log.
 
@@ -593,15 +592,12 @@ def test_summarize_event_bouts_realizada_sem_metodo_fica_fora_e_avisa(
     ``status='completed'`` juntos --, então silenciar o caso faria a soma dos baldes bater
     com um ``n_bouts`` que esconde a linha. O aviso vai por ``logging``, nunca ``print``.
 
-    O ``disabled = False`` não é adorno: ``alembic/env.py`` chama ``fileConfig`` sem
-    ``disable_existing_loggers=False``, e o default dessa função **desliga** todo logger já
-    existente. Como ``tests/test_migrations.py`` carrega a config do Alembic, qualquer teste
-    que rode depois dele encontra os loggers da aplicação mudos -- e este teste passava
-    sozinho e falhava na suíte inteira. O ``monkeypatch`` restaura o estado no teardown; a
-    correção na raiz (um argumento em ``alembic/env.py``) está reportada como follow-up,
-    porque muda o comportamento de log de ``alembic upgrade`` e não é escopo desta sprint.
+    Este teste precisava de um ``monkeypatch`` do ``disabled`` do logger até a Sprint 012-02:
+    ``alembic/env.py`` chamava ``fileConfig`` com o default ``disable_existing_loggers=True``,
+    que **desliga** todo logger já existente, e ``tests/test_migrations.py`` é coletado antes
+    de ``apps/**``. A causa foi consertada na raiz (um argumento em ``alembic/env.py``, com a
+    razão no comentário de lá), então o contorno saiu daqui.
     """
-    monkeypatch.setattr(logging.getLogger("apps.events.selectors"), "disabled", False)
     event = _add_event(db_session, "UFC 300", date(2024, 4, 13))
     vencedor = FighterFactory.build(name="Alex Pereira")
     db_session.add(vencedor)

@@ -1,4 +1,8 @@
-"""Schemas Pydantic de saída do app de events.
+"""Schemas Pydantic do app de events: a leitura e os relatórios dos dois endpoints de escrita.
+
+``EventSyncReportOut`` e ``CatalogDiscoverReportOut`` são da SPEC 012 e **não** são leitura: são
+o que o clique de sincronização e a varredura de catálogo devolvem. Antes do M10 este módulo era
+só de saída de leitura.
 
 ``EventOut`` é o contrato de leitura reusado em list e detail (identidade do event
 + ``source``, RF-09). ``BoutCardOut`` é o resumo de uma luta no card do event --
@@ -25,6 +29,7 @@ from datetime import date
 from pydantic import BaseModel, ConfigDict
 
 from apps.bouts.enums import BoutMethod, BoutStatus, Corner
+from apps.events.services import SourceUsed
 from apps.predictions.schemas import MatchupFighterOut
 
 
@@ -167,3 +172,35 @@ class EventDetailOut(EventOut):
     bouts: list[BoutCardOut]
     summary: EventSummaryOut | None  # None = sem luta realizada classificável, nunca zeros
     highlights: EventHighlightsOut | None  # None pelo mesmo critério de ``summary``
+
+
+class EventSyncReportOut(BaseModel):
+    """Relatório do que o clique de sincronização fez -- e do que custou (RF-03).
+
+    ``without_outcome`` é a **soma** de dois diagnósticos que o domínio mantém separados: luta
+    casada cujo desfecho a fonte ainda não publicou, e luta agendada que não existe no card da
+    fonte (grafia divergente ou card remontado). O contrato HTTP pede um número só; o log do
+    service continua nomeando cada causa.
+
+    ``source_used`` é a fonte de **menor precedência** consultada: a Cito aparece quando este
+    evento precisou de dado de menor precedência (o fato que importa para a ADR 0008), e nada de
+    custo fica escondido porque ``quota_calls_spent`` declara o gasto ao lado.
+    """
+
+    promoted: int  # lutas que viraram ``completed`` nesta execução
+    without_outcome: int  # "a fonte não tinha" + "não casou no card"
+    source_used: SourceUsed
+    quota_calls_spent: int  # chamadas à Cito; 0 no caminho da fonte oficial
+
+
+class CatalogDiscoverReportOut(BaseModel):
+    """Relatório da varredura de catálogo. **Sem quota** (D-05): a fonte oficial é gratuita.
+
+    ``mapped`` conta eventos que **ganharam** ``ufc_event_id`` nesta execução -- medido pelo
+    estado (pendentes antes menos pendentes depois), nunca pela narração do relatório de
+    cobertura, que conta "corroborado pela fonte" e num rerun devolveria o total inteiro de novo.
+    """
+
+    mapped: int  # eventos que ganharam ``ufc_event_id`` nesta execução
+    still_unmapped: int  # eventos da janela que seguem sem identificador
+    requests_spent: int  # requisições à fonte oficial; dezenas, sequenciais, sem paralelismo

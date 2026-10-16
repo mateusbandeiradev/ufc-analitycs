@@ -1,7 +1,7 @@
 # Makefile -- gate único de qualidade do backend/ingestão da MMA Analytics Platform.
 # `make ci` é o contrato entre o dev local e o CI (mesmos comandos).
 
-.PHONY: ci lint typecheck test format security test-db run build-web
+.PHONY: ci lint typecheck test format security test-db openapi run build-web
 
 ci: lint typecheck test
 
@@ -28,6 +28,14 @@ security:
 test-db:
 	@PGPASSWORD=$${DB_PASSWORD:-devpass} createdb \
 		-h $${DB_HOST:-postgres} -U $${DB_USER:-devuser} ufc_bum_test 2>/dev/null || true
+
+# Regenera o contrato OpenAPI que a SPA consome (web/openapi.json).
+# FORA do `ci` de propósito: `ci` não muta arquivo. Rode ao fim de toda sprint que
+# mexe em schema ou em rota -- a dívida de contrato defasado já reincidiu duas vezes
+# (SPEC 011, Sprints 03 e 06), e uma sprint backend-only não tem como detectar sozinha
+# o que deixou atrás. Depois deste alvo, rode `cd web && npm run gen:api`.
+openapi:
+	APP_ENV=test uv run python -c "import json; from mma_analytics.app import create_app; print(json.dumps(create_app().openapi(), indent=2))" > web/openapi.json
 
 # Builda a SPA (web/dist) e sobe a API em foreground, servindo /api/v1 + a SPA.
 # No devcontainer isso já roda em background via post-start.sh; este alvo é o

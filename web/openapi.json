@@ -355,6 +355,89 @@
         }
       }
     },
+    "/api/v1/events/{event_id}/sync": {
+      "post": {
+        "tags": [
+          "events"
+        ],
+        "summary": "Sync Event Endpoint",
+        "description": "Promove as lutas ``scheduled`` do event com o desfecho da fonte, e declara o custo.\n\nIdempotente **por estado, n\u00e3o por flag** (RF-04): evento sem luta agendada responde 200 com\nzero promovidas, sem escrever e sem consultar fonte nenhuma -- segundo clique custa zero,\ninclusive zero quota.\n\n404 quando o event n\u00e3o existe; **409 ``missing_official_id``** quando ele existe mas n\u00e3o tem\n``ufc_event_id``, sem gastar chamada nenhuma (RF-02).",
+        "operationId": "sync_event_endpoint_api_v1_events__event_id__sync_post",
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Event Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventSyncReportOut"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Event n\u00e3o encontrado"
+          },
+          "409": {
+            "description": "Event sem ufc_event_id (missing_official_id): chame POST /api/v1/catalog/discover antes. Nenhuma chamada a fonte alguma foi gasta."
+          },
+          "500": {
+            "description": "A fonte publicou desfecho que n\u00e3o se traduz (unmapped_outcome_label) ou mudou de contrato (source_contract_changed): repetir n\u00e3o conserta nenhum dos dois."
+          },
+          "502": {
+            "description": "Fonte oficial indispon\u00edvel (official_source_unavailable)"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/catalog/discover": {
+      "post": {
+        "tags": [
+          "catalog"
+        ],
+        "summary": "Discover Catalog Endpoint",
+        "description": "Varre o cat\u00e1logo oficial e grava ``events.ufc_event_id`` nos eventos que a fonte corrobora.\n\nOpera\u00e7\u00e3o de manuten\u00e7\u00e3o de **cat\u00e1logo**, n\u00e3o de um evento: uma execu\u00e7\u00e3o mapeia **todos** os\npendentes da janela, n\u00e3o s\u00f3 o evento que o humano clicou. Custa dezenas de requisi\u00e7\u00f5es\nsequenciais, sem paralelismo (decis\u00e3o do M7, para n\u00e3o parecer abuso da origem), e **zero\nquota** -- a fonte oficial \u00e9 gratuita e o gate da Cito n\u00e3o se aplica a ela (RF-09, D-05).\n\n\u00c9 este endpoint que desbloqueia os eventos agendados sem identificador, para os quais o\n``POST /events/{id}/sync`` responde 409 ``missing_official_id``.",
+        "operationId": "discover_catalog_endpoint_api_v1_catalog_discover_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogDiscoverReportOut"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A fonte oficial mudou de contrato (source_contract_changed)"
+          },
+          "502": {
+            "description": "Fonte oficial indispon\u00edvel (official_source_unavailable)"
+          }
+        }
+      }
+    },
     "/api/v1/bouts/{bout_id}": {
       "get": {
         "tags": [
@@ -1632,6 +1715,30 @@
         "title": "CardBoutPredictionOut",
         "description": "Predi\u00e7\u00e3o neutra de canto de uma luta do card, ou o motivo da aus\u00eancia.\n\nQuando a luta n\u00e3o p\u00f4de ser predita, as probabilidades e o vencedor previsto s\u00e3o ``null`` e\n``unavailable_reason`` explica o porqu\u00ea -- a luta continua listada, para o consumidor ver o\ncard inteiro. Os cantos tamb\u00e9m s\u00e3o ``null`` quando a luta n\u00e3o tem os dois cadastrados.\n\nO motivo tem **duas faces** desde o M9 (RF-28 / D-08): ``unavailable_reason`` \u00e9 prosa para\nhumano e ``unavailable_code`` \u00e9 o enum que a interface consome. As duas causas exclusivas do\ncard (``missing_corners`` e ``repeated_fighter``) nascem aqui, e s\u00f3 aqui."
       },
+      "CatalogDiscoverReportOut": {
+        "properties": {
+          "mapped": {
+            "type": "integer",
+            "title": "Mapped"
+          },
+          "still_unmapped": {
+            "type": "integer",
+            "title": "Still Unmapped"
+          },
+          "requests_spent": {
+            "type": "integer",
+            "title": "Requests Spent"
+          }
+        },
+        "type": "object",
+        "required": [
+          "mapped",
+          "still_unmapped",
+          "requests_spent"
+        ],
+        "title": "CatalogDiscoverReportOut",
+        "description": "Relat\u00f3rio da varredura de cat\u00e1logo. **Sem quota** (D-05): a fonte oficial \u00e9 gratuita.\n\n``mapped`` conta eventos que **ganharam** ``ufc_event_id`` nesta execu\u00e7\u00e3o -- medido pelo\nestado (pendentes antes menos pendentes depois), nunca pela narra\u00e7\u00e3o do relat\u00f3rio de\ncobertura, que conta \"corroborado pela fonte\" e num rerun devolveria o total inteiro de novo."
+      },
       "CommonOpponentBoutOut": {
         "properties": {
           "bout_id": {
@@ -2147,6 +2254,40 @@
         ],
         "title": "EventSummaryOut",
         "description": "Contagem por m\u00e9todo das lutas **realizadas** do card; ``n_bouts`` \u00e9 o denominador.\n\nA interface mostra ``n_bouts`` junto da contagem para que um card misto nunca se leia\ncomo o card inteiro.\n\nOs seis baldes somam ``n_bouts``. O balde ``dq`` \u00e9 obrigat\u00f3rio: ``BoutMethod`` tem cinco\nmembros, e sem ele as lutas por desqualifica\u00e7\u00e3o sairiam do resumo com a soma ficando\nmenor que o total **sem erro nenhum**. ``draws`` n\u00e3o vem de ``method`` -- ``BoutMethod``\nn\u00e3o tem ``DRAW`` --, e sim de ``winner_id`` nulo."
+      },
+      "EventSyncReportOut": {
+        "properties": {
+          "promoted": {
+            "type": "integer",
+            "title": "Promoted"
+          },
+          "without_outcome": {
+            "type": "integer",
+            "title": "Without Outcome"
+          },
+          "source_used": {
+            "type": "string",
+            "enum": [
+              "ufc_official",
+              "cito",
+              "none"
+            ],
+            "title": "Source Used"
+          },
+          "quota_calls_spent": {
+            "type": "integer",
+            "title": "Quota Calls Spent"
+          }
+        },
+        "type": "object",
+        "required": [
+          "promoted",
+          "without_outcome",
+          "source_used",
+          "quota_calls_spent"
+        ],
+        "title": "EventSyncReportOut",
+        "description": "Relat\u00f3rio do que o clique de sincroniza\u00e7\u00e3o fez -- e do que custou (RF-03).\n\n``without_outcome`` \u00e9 a **soma** de dois diagn\u00f3sticos que o dom\u00ednio mant\u00e9m separados: luta\ncasada cujo desfecho a fonte ainda n\u00e3o publicou, e luta agendada que n\u00e3o existe no card da\nfonte (grafia divergente ou card remontado). O contrato HTTP pede um n\u00famero s\u00f3; o log do\nservice continua nomeando cada causa.\n\n``source_used`` \u00e9 a fonte de **menor preced\u00eancia** consultada: a Cito aparece quando este\nevento precisou de dado de menor preced\u00eancia (o fato que importa para a ADR 0008), e nada de\ncusto fica escondido porque ``quota_calls_spent`` declara o gasto ao lado."
       },
       "FeaturesFreshnessOut": {
         "properties": {

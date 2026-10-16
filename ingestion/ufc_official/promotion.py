@@ -47,7 +47,16 @@ from apps.bouts.enums import BoutStatus
 from apps.bouts.models import Bout, BoutFighter
 from apps.fighters.models import Fighter
 from ingestion.normalize import normalize_name
-from ingestion.ufc_official.dto import UfcOfficialEvent, UfcOfficialFight, UfcOfficialFighter
+from ingestion.ufc_official.cache import OfficialEventCache
+from ingestion.ufc_official.client import UfcOfficialClient
+from ingestion.ufc_official.dto import (
+    UfcOfficialError,
+    UfcOfficialEvent,
+    UfcOfficialFight,
+    UfcOfficialFighter,
+    is_absent_event_payload,
+    parse_event,
+)
 from ingestion.ufc_official.outcome import (
     OfficialOutcome,
     UfcOfficialOutcomeError,
@@ -55,6 +64,44 @@ from ingestion.ufc_official.outcome import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def load_official_event(
+    ufc_event_id: int, *, cache: OfficialEventCache, client: UfcOfficialClient
+) -> UfcOfficialEvent:
+    """Payload do cache quando houver, da rede quando não; **zero** quota sempre.
+
+    A fonte oficial é gratuita, sem autenticação e sem teto documentado -- não há gate aqui, e a
+    ausência dele é deliberada (D-05).
+
+    **Não** reusa ``discovery._fetch_payload``: aquele ENGOLE ``UfcOfficialError`` de propósito,
+    para a varredura de mais de mil ids não morrer no primeiro soluço da origem. Aqui há **um**
+    id só, e engolir transformaria "a fonte está fora do ar" em "o evento não existe" -- o 502
+    do endpoint viraria um 200 mentindo.
+
+    A checagem de envelope vazio, essa sim, é obrigatória: a fonte responde **200** com
+    ``{"LiveEventDetail": {}}`` para id inexistente, e deixar esse corpo chegar ao cache
+    congelaria o id para sempre (ele passaria a ser "conhecido" e nunca mais seria re-sondado).
+    Com um id só, ausência não é buraco a pular: é resposta, e tem de ser ruidosa.
+    """
+    payload, _ = cache.get_or_fetch(ufc_event_id, lambda alvo: _payload_presente(client, alvo))
+    if payload is None:
+        raise UfcOfficialError(
+            f"A fonte oficial não tem o evento {ufc_event_id} (envelope vazio): o identificador "
+            "persistido não corresponde a nenhum evento publicado. Nada foi gravado no cache -- "
+            "gravar a ausência congelaria o id."
+        )
+    return parse_event(payload, event_id=ufc_event_id)
+
+
+def _payload_presente(client: UfcOfficialClient, ufc_event_id: int) -> object | None:
+    """O payload cru, ou ``None`` quando a fonte diz que o id não existe (envelope vazio).
+
+    ``None`` é o contrato do ``OfficialEventCache`` para "não grave isto". Falha de transporte
+    **não** passa por aqui: ``UfcOfficialError`` propaga.
+    """
+    payload = client.fetch_event_payload(ufc_event_id)
+    return None if is_absent_event_payload(payload) else payload
 
 
 @dataclass(frozen=True)
@@ -78,8 +125,12 @@ class EventPromotionReport:
 
 
 @dataclass(frozen=True)
-class _ScheduledBout:
-    """Uma luta agendada persistida, reduzida ao que o casamento precisa."""
+class ScheduledBout:
+    """Uma luta agendada persistida, reduzida ao que o casamento precisa.
+
+    ``fighters_by_name`` é ``{nome normalizado -> fighters.id}``: é a chave que as **duas**
+    fontes usam para casar a luta persistida com a luta publicada.
+    """
 
     bout_id: int
     fighters_by_name: dict[str, int]
@@ -119,7 +170,7 @@ def promote_event_bouts(
     Commit é do chamador; a tradução de **todas** as lutas acontece antes da primeira
     atribuição, então um rótulo desconhecido no meio do card não deixa promoção parcial.
     """
-    agendadas = _scheduled_bouts(session, event_id)
+    agendadas = scheduled_bouts_by_name(session, event_id)
     if not agendadas:
         logger.info(
             "Evento %d não tem luta agendada; nada a promover e nada buscado (RF-04).", event_id
@@ -190,8 +241,16 @@ def promote_event_bouts(
     )
 
 
-def _scheduled_bouts(session: Session, event_id: int) -> list[_ScheduledBout]:
+def scheduled_bouts_by_name(session: Session, event_id: int) -> list[ScheduledBout]:
     """As lutas ``scheduled`` do evento, com o nome normalizado de cada canto.
+
+    **Pública desde a Sprint 02 da SPEC 012** (DP-13), quando nasceu o segundo callsite: o
+    fallback da Cito (``ingestion.cito.outcome_fallback``) precisa exatamente das lutas que
+    sobraram ``scheduled`` depois da fonte oficial, com o nome normalizado de cada canto.
+    Promovida **como está**, sem generalização -- o mesmo movimento que o projeto já fez com
+    ``enforce_human_gate`` (M6, Slice 03), ``load_existing_fighters`` (M6, Slice 06) e
+    ``EVENT_DATE_TOLERANCE`` (M9, Slice 04). Duas cópias desta consulta em módulos diferentes é
+    a duplicação que mais machucaria aqui.
 
     **Não reusa** ``fighter_ids._persisted_bouts_by_event`` (varre a janela inteira, sem filtro
     de ``status``) nem ``sync_scheduled.persisted_bout_corners`` (chaveia por par de
@@ -206,11 +265,11 @@ def _scheduled_bouts(session: Session, event_id: int) -> list[_ScheduledBout]:
         .where(Bout.event_id == event_id, Bout.status == BoutStatus.SCHEDULED)
         .order_by(Bout.id, Fighter.id)
     )
-    por_luta: dict[int, _ScheduledBout] = {}
+    por_luta: dict[int, ScheduledBout] = {}
     for bout_id, fighter_id, name_normalized in session.execute(statement):
         luta = por_luta.get(bout_id)
         if luta is None:
-            luta = _ScheduledBout(bout_id=bout_id, fighters_by_name={})
+            luta = ScheduledBout(bout_id=bout_id, fighters_by_name={})
             por_luta[bout_id] = luta
         luta.fighters_by_name[name_normalized] = fighter_id
     return list(por_luta.values())
@@ -248,7 +307,7 @@ def _normalized_name(fighter: UfcOfficialFighter) -> str:
 
 
 def _persisted_winner_id(
-    persistida: _ScheduledBout,
+    persistida: ScheduledBout,
     da_fonte: UfcOfficialFight,
     desfecho: OfficialOutcome,
 ) -> int | None:

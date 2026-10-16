@@ -17,10 +17,12 @@ desatualizado -- é a cicatriz do ``bout_features``.
 from __future__ import annotations
 
 import json
+import shutil
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
 
+import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -30,9 +32,11 @@ from apps.bouts.models import Bout, BoutFighter
 from apps.events.models import Event
 from apps.fighters.models import Fighter
 from ingestion.normalize import normalize_name
-from ingestion.ufc_official.dto import UfcOfficialEvent, parse_event
+from ingestion.ufc_official.cache import OfficialEventCache
+from ingestion.ufc_official.client import UfcOfficialClient
+from ingestion.ufc_official.dto import UfcOfficialError, UfcOfficialEvent, parse_event
 from ingestion.ufc_official.outcome import UfcOfficialOutcomeError
-from ingestion.ufc_official.promotion import promote_event_bouts
+from ingestion.ufc_official.promotion import load_official_event, promote_event_bouts
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "ufc_official"
 
@@ -548,3 +552,86 @@ def test_promocao_so_toca_o_evento_pedido(db_session: Session) -> None:
 
     assert _luta_persistida(db_session, vizinha.id).status is BoutStatus.SCHEDULED
     assert _luta_persistida(db_session, vizinha.id).method is None
+
+
+# --------------------------------------------------------------------------- #
+# O carregador real: cache em disco, rede quando preciso, e nenhum erro engolido
+# --------------------------------------------------------------------------- #
+
+# Ausência na fonte: HTTP **200** com o envelope vazio -- nunca 404 (medido nos ids 0, 1344,
+# 1345, 1350, 1400, 2000, 5000 e 99999).
+_ENVELOPE_VAZIO: dict[str, dict[str, object]] = {"LiveEventDetail": {}}
+_BASE_URL = "https://d29dxerjsp82wz.cloudfront.net"
+
+
+class _TransporteEspiao:
+    """``httpx.MockTransport`` que **conta** requisições e serve o corpo combinado."""
+
+    def __init__(self, corpo: object, status: int = 200) -> None:
+        self._corpo = corpo
+        self._status = status
+        self.requisicoes = 0
+
+    def _handler(self, request: httpx.Request) -> httpx.Response:
+        self.requisicoes += 1
+        return httpx.Response(self._status, json=self._corpo)
+
+    @property
+    def client(self) -> UfcOfficialClient:
+        return UfcOfficialClient(base_url=_BASE_URL, transport=httpx.MockTransport(self._handler))
+
+
+def test_carregador_oficial_serve_do_cache_sem_tocar_a_rede(tmp_path: Path) -> None:
+    """Cache hit custa **zero** requisição -- é o que torna o clique barato (RF não-funcional)."""
+    shutil.copy(_FIXTURES / f"event_live_{_EVENT_ID}.json", tmp_path)
+    transporte = _TransporteEspiao(_ENVELOPE_VAZIO)
+
+    evento = load_official_event(
+        _EVENT_ID, cache=OfficialEventCache(tmp_path), client=transporte.client
+    )
+
+    assert evento.event_id == _EVENT_ID
+    assert len(evento.fight_card) == _FIGHTS_IN_CARD
+    assert transporte.requisicoes == 0
+
+
+def test_carregador_oficial_baixa_e_materializa_o_payload_cru(tmp_path: Path) -> None:
+    """Cache miss busca uma vez e grava o JSON **cru** -- o próximo clique não repete a rede."""
+    bruto = _raw(f"event_live_{_EVENT_ID}.json")
+    transporte = _TransporteEspiao(bruto)
+    cache = OfficialEventCache(tmp_path)
+
+    evento = load_official_event(_EVENT_ID, cache=cache, client=transporte.client)
+
+    assert evento.event_id == _EVENT_ID
+    assert transporte.requisicoes == 1
+    em_disco = json.loads((tmp_path / f"event_live_{_EVENT_ID}.json").read_text(encoding="utf-8"))
+    assert em_disco == bruto
+
+
+def test_carregador_oficial_recusa_envelope_vazio_sem_congelar_o_id(tmp_path: Path) -> None:
+    """Envelope vazio levanta e **nada** vai para o disco: gravá-lo congelaria o id para sempre.
+
+    A fonte responde 200 com ``{"LiveEventDetail": {}}`` para id inexistente. Aqui há **um** id
+    só, então "não existe" não é um buraco a pular: é a resposta do endpoint, e ela tem de ser
+    ruidosa.
+    """
+    transporte = _TransporteEspiao(_ENVELOPE_VAZIO)
+
+    with pytest.raises(UfcOfficialError):
+        load_official_event(_EVENT_ID, cache=OfficialEventCache(tmp_path), client=transporte.client)
+
+    assert not (tmp_path / f"event_live_{_EVENT_ID}.json").exists()
+
+
+def test_carregador_oficial_propaga_falha_de_transporte(tmp_path: Path) -> None:
+    """``UfcOfficialError`` **não** é engolido aqui -- diferente de ``discovery._fetch_payload``.
+
+    Aquele engole de propósito, para a varredura de mais de mil ids não morrer no primeiro
+    soluço da origem. Aqui há um id só, e engolir transformaria "a fonte está fora do ar" em "o
+    evento não existe": o 502 do endpoint viraria um 200 mentindo.
+    """
+    transporte = _TransporteEspiao(_ENVELOPE_VAZIO, status=503)
+
+    with pytest.raises(UfcOfficialError):
+        load_official_event(_EVENT_ID, cache=OfficialEventCache(tmp_path), client=transporte.client)

@@ -167,6 +167,61 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/events/{event_id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync Event Endpoint
+         * @description Promove as lutas ``scheduled`` do event com o desfecho da fonte, e declara o custo.
+         *
+         *     Idempotente **por estado, não por flag** (RF-04): evento sem luta agendada responde 200 com
+         *     zero promovidas, sem escrever e sem consultar fonte nenhuma -- segundo clique custa zero,
+         *     inclusive zero quota.
+         *
+         *     404 quando o event não existe; **409 ``missing_official_id``** quando ele existe mas não tem
+         *     ``ufc_event_id``, sem gastar chamada nenhuma (RF-02).
+         */
+        post: operations["sync_event_endpoint_api_v1_events__event_id__sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/catalog/discover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Discover Catalog Endpoint
+         * @description Varre o catálogo oficial e grava ``events.ufc_event_id`` nos eventos que a fonte corrobora.
+         *
+         *     Operação de manutenção de **catálogo**, não de um evento: uma execução mapeia **todos** os
+         *     pendentes da janela, não só o evento que o humano clicou. Custa dezenas de requisições
+         *     sequenciais, sem paralelismo (decisão do M7, para não parecer abuso da origem), e **zero
+         *     quota** -- a fonte oficial é gratuita e o gate da Cito não se aplica a ela (RF-09, D-05).
+         *
+         *     É este endpoint que desbloqueia os eventos agendados sem identificador, para os quais o
+         *     ``POST /events/{id}/sync`` responde 409 ``missing_official_id``.
+         */
+        post: operations["discover_catalog_endpoint_api_v1_catalog_discover_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/bouts/{bout_id}": {
         parameters: {
             query?: never;
@@ -559,6 +614,22 @@ export interface components {
             unavailable_code: components["schemas"]["UnavailableCode"] | null;
         };
         /**
+         * CatalogDiscoverReportOut
+         * @description Relatório da varredura de catálogo. **Sem quota** (D-05): a fonte oficial é gratuita.
+         *
+         *     ``mapped`` conta eventos que **ganharam** ``ufc_event_id`` nesta execução -- medido pelo
+         *     estado (pendentes antes menos pendentes depois), nunca pela narração do relatório de
+         *     cobertura, que conta "corroborado pela fonte" e num rerun devolveria o total inteiro de novo.
+         */
+        CatalogDiscoverReportOut: {
+            /** Mapped */
+            mapped: number;
+            /** Still Unmapped */
+            still_unmapped: number;
+            /** Requests Spent */
+            requests_spent: number;
+        };
+        /**
          * CommonOpponentBoutOut
          * @description Uma luta contra o adversário em comum, pelo desfecho -- sem box-score.
          *
@@ -750,6 +821,32 @@ export interface components {
             no_contests: number;
             /** Dq */
             dq: number;
+        };
+        /**
+         * EventSyncReportOut
+         * @description Relatório do que o clique de sincronização fez -- e do que custou (RF-03).
+         *
+         *     ``without_outcome`` é a **soma** de dois diagnósticos que o domínio mantém separados: luta
+         *     casada cujo desfecho a fonte ainda não publicou, e luta agendada que não existe no card da
+         *     fonte (grafia divergente ou card remontado). O contrato HTTP pede um número só; o log do
+         *     service continua nomeando cada causa.
+         *
+         *     ``source_used`` é a fonte de **menor precedência** consultada: a Cito aparece quando este
+         *     evento precisou de dado de menor precedência (o fato que importa para a ADR 0008), e nada de
+         *     custo fica escondido porque ``quota_calls_spent`` declara o gasto ao lado.
+         */
+        EventSyncReportOut: {
+            /** Promoted */
+            promoted: number;
+            /** Without Outcome */
+            without_outcome: number;
+            /**
+             * Source Used
+             * @enum {string}
+             */
+            source_used: "ufc_official" | "cito" | "none";
+            /** Quota Calls Spent */
+            quota_calls_spent: number;
         };
         /**
          * FeaturesFreshnessOut
@@ -1314,6 +1411,99 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    sync_event_endpoint_api_v1_events__event_id__sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                event_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventSyncReportOut"];
+                };
+            };
+            /** @description Event não encontrado */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Event sem ufc_event_id (missing_official_id): chame POST /api/v1/catalog/discover antes. Nenhuma chamada a fonte alguma foi gasta. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description A fonte publicou desfecho que não se traduz (unmapped_outcome_label) ou mudou de contrato (source_contract_changed): repetir não conserta nenhum dos dois. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Fonte oficial indisponível (official_source_unavailable) */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    discover_catalog_endpoint_api_v1_catalog_discover_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogDiscoverReportOut"];
+                };
+            };
+            /** @description A fonte oficial mudou de contrato (source_contract_changed) */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Fonte oficial indisponível (official_source_unavailable) */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

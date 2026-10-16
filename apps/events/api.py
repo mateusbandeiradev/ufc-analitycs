@@ -1,18 +1,27 @@
-"""Router fino de events (somente leitura).
+"""Router fino de events: a leitura do acervo e a **sincronização sob demanda** (SPEC 012).
 
-Valida a entrada, delega a leitura ao selector e devolve o response schema; não
-executa query no router. ``list`` responde o envelope ``Page[EventOut]`` (recentes
-primeiro, opcionalmente particionado por ``when``) e ``detail`` levanta 404 quando o
-event não existe, compondo o card de bouts, a contagem por método e os destaques a
-partir dos selectors.
+Valida a entrada, delega a leitura ao selector e a escrita ao service, e devolve o response
+schema; não executa query no router. ``list`` responde o envelope ``Page[EventOut]`` (recentes
+primeiro, opcionalmente particionado por ``when``) e ``detail`` levanta 404 quando o event não
+existe, compondo o card de bouts, a contagem por método e os destaques a partir dos selectors.
+
+``POST /{event_id}/sync`` é o **primeiro endpoint de escrita de events** (a API era 100% de
+leitura até o M10): promove as lutas agendadas com o desfecho da fonte oficial. Responde **409
+``missing_official_id``** quando o evento não tem ``ufc_event_id``, sem gastar chamada nenhuma --
+e é esse código que a interface usa como protocolo para chamar ``POST /catalog/discover`` antes.
+O ``sync`` **não** chama o ``discover`` por dentro (D-03): cada endpoint tem um propósito só, e
+esconder dezenas de requisições sequenciais dentro de "sincronizar um evento" tornaria o custo
+invisível.
 
 **A ordem de declaração das rotas é load-bearing**: ``/latest`` precede
 ``/{event_id}``, senão o FastAPI casa ``event_id="latest"`` e devolve 422 -- um erro
-silenciosamente plausível ("id inválido") numa rota que deveria responder 200.
+silenciosamente plausível ("id inválido") numa rota que deveria responder 200. O ``POST
+/{event_id}/sync`` não entra nesse conflito: o método é outro e o caminho tem um segmento a mais.
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -24,10 +33,12 @@ from apps.events.schemas import (
     BoutCardFighterOut,
     BoutCardOut,
     BoutHighlightOut,
+    CatalogDiscoverReportOut,
     EventDetailOut,
     EventHighlightsOut,
     EventOut,
     EventSummaryOut,
+    EventSyncReportOut,
     FinishHighlightOut,
     UpsetHighlightOut,
 )
@@ -41,12 +52,99 @@ from apps.events.selectors import (
     list_events,
     summarize_event_bouts,
 )
+from apps.events.services import (
+    EventSyncSources,
+    MissingOfficialEventIdError,
+    discover_official_event_ids,
+    sync_event_outcomes,
+)
 from apps.fighters.models import Fighter
 from apps.predictions.schemas import MatchupFighterOut
+from ingestion.cito.cache import EventStatsCache
+from ingestion.cito.client import CallBudget, CitoClient
+from ingestion.cito.outcome_fallback import CITO_CALLS_PER_EVENT, load_cito_outcomes
+from ingestion.ufc_official.cache import OfficialEventCache
+from ingestion.ufc_official.client import UfcOfficialClient
+from ingestion.ufc_official.dto import UfcOfficialContractError, UfcOfficialError
+from ingestion.ufc_official.outcome import UfcOfficialOutcomeError
+from ingestion.ufc_official.promotion import load_official_event
 from mma_analytics.db import get_session
 from mma_analytics.pagination import Page, PageParams, page_params
+from mma_analytics.settings import settings
 
 router = APIRouter(prefix="/events", tags=["events"])
+
+# Diretórios de cache em disco, declarados aqui como os **nove** entrypoints de CLI já fazem
+# (quatro em ``ingestion/ufc_official/*``, cinco em ``ingestion/cito/*``). Extrair uma constante
+# única agora seria refatoração de dez módulos -- chore próprio, não contrabando desta sprint.
+# Os valores **têm** de bater com os das CLIs: um endpoint lendo um cache diferente do que a CLI
+# escreve seria defeito silencioso, com o sintoma "o sync está lento e gasta quota", sem erro.
+_OFFICIAL_CACHE_DIR = Path(".cache") / "ufc_official"
+_CITO_CACHE_DIR = Path(".cache") / "cito"
+
+# Quem autorizou o gasto de quota, para a terceira porta do gate (RF-10). Sem autenticação no
+# MVP, "quem" é a **porta** -- a interface e a rota --, não uma identidade de usuário.
+_AUTORIZADO_POR = "clique humano na interface (POST /api/v1/events/{event_id}/sync)"
+
+# Contratos de erro do ``sync``, declarados para entrarem no OpenAPI. Só ``description``: o
+# precedente é ``_MATCHUP_ERROR_RESPONSES`` em ``apps.predictions.api``, e a interface decide
+# pelo **status** (o 409 é único nesta API), nunca por parse da prosa (D-08 da SPEC 011).
+_SYNC_ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
+    404: {"description": "Event não encontrado"},
+    409: {
+        "description": (
+            "Event sem ufc_event_id (missing_official_id): chame POST /api/v1/catalog/discover "
+            "antes. Nenhuma chamada a fonte alguma foi gasta."
+        )
+    },
+    500: {
+        "description": (
+            "A fonte publicou desfecho que não se traduz (unmapped_outcome_label) ou mudou de "
+            "contrato (source_contract_changed): repetir não conserta nenhum dos dois."
+        )
+    },
+    502: {"description": "Fonte oficial indisponível (official_source_unavailable)"},
+}
+
+
+def get_event_sync_sources() -> EventSyncSources:
+    """Dependência: de onde o desfecho vem. Sobreposta nos testes por um espião que conta.
+
+    A fonte oficial custa zero quota e não tem gate (D-05); a Cito custa até
+    ``CITO_CALLS_PER_EVENT`` e tem o gate humano aplicado **dentro** do carregador, onde a
+    primeira unidade de quota poderia ser gasta. O ``CallBudget`` nasce por request: o teto é
+    por **evento**, e um orçamento de processo faria o segundo clique do dia estourar.
+
+    O ``CitoClient`` é construído aqui em vez de por ``build_cito_client`` porque aquele exige um
+    ``fixture_dir`` que só uma CLI tem (``--fixture-dir``); um endpoint não tem modo fixture.
+    """
+    official = OfficialEventCache(_OFFICIAL_CACHE_DIR)
+    cito_cache = EventStatsCache(_CITO_CACHE_DIR)
+    cito_client = CitoClient(
+        token=settings.cito_api_token,
+        base_url=settings.cito_base_url,
+        budget=CallBudget(limit=CITO_CALLS_PER_EVENT),
+    )
+    return EventSyncSources(
+        load_official=lambda ufc_event_id: load_official_event(
+            ufc_event_id, cache=official, client=UfcOfficialClient()
+        ),
+        load_cito=lambda cito_slug: load_cito_outcomes(
+            cito_slug,
+            cache=cito_cache,
+            client=cito_client,
+            authorized_by=_AUTORIZADO_POR,
+        ),
+    )
+
+
+def _detalhe(code: str, mensagem: str) -> dict[str, str]:
+    """Corpo de erro com código legível por máquina ao lado da prosa (DP-03).
+
+    A interface decide pelo **status**; o ``code`` serve ao log e à mensagem ao operador, e vem
+    no mesmo corpo para que ninguém precise parsear a prosa.
+    """
+    return {"code": code, "message": mensagem}
 
 
 def _to_bout_card_out(bout: Bout) -> BoutCardOut:
@@ -220,3 +318,117 @@ def get_event_endpoint(
     if event is None:
         raise HTTPException(status_code=404, detail="Event não encontrado")
     return _to_event_detail_out(session, event)
+
+
+@router.post("/{event_id}/sync", response_model=EventSyncReportOut, responses=_SYNC_ERROR_RESPONSES)
+def sync_event_endpoint(
+    event_id: int,
+    session: Annotated[Session, Depends(get_session)],
+    sources: Annotated[EventSyncSources, Depends(get_event_sync_sources)],
+) -> EventSyncReportOut:
+    """Promove as lutas ``scheduled`` do event com o desfecho da fonte, e declara o custo.
+
+    Idempotente **por estado, não por flag** (RF-04): evento sem luta agendada responde 200 com
+    zero promovidas, sem escrever e sem consultar fonte nenhuma -- segundo clique custa zero,
+    inclusive zero quota.
+
+    404 quando o event não existe; **409 ``missing_official_id``** quando ele existe mas não tem
+    ``ufc_event_id``, sem gastar chamada nenhuma (RF-02).
+    """
+    event = get_event_by_id(session, event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event não encontrado")
+    try:
+        relatorio = sync_event_outcomes(session, event, sources)
+    except MissingOfficialEventIdError as exc:
+        raise HTTPException(
+            status_code=409, detail=_detalhe("missing_official_id", str(exc))
+        ) from exc
+    except UfcOfficialOutcomeError as exc:
+        # ANTES do pai, e **500**, não 502: 502 se lê como transitório, e repetir nunca conserta
+        # um rótulo que o nosso mapa não tem -- o operador reencaminharia e concluiria, errado,
+        # que a fonte está instável. A mensagem da exceção já nomeia a luta da fonte e os
+        # rótulos; o prefixo liga isso ao evento que o humano clicou.
+        raise HTTPException(
+            status_code=500,
+            detail=_detalhe("unmapped_outcome_label", f"Evento {event_id}: {exc}"),
+        ) from exc
+    except UfcOfficialContractError as exc:
+        # Também ANTES do pai, e também 500: contrato mudado é lacuna no **nosso** código, que
+        # só sai com mudança de código. A ordem é load-bearing -- o Python casa o primeiro
+        # ``except`` compatível, então o pai na frente capturaria os três.
+        raise HTTPException(
+            status_code=500,
+            detail=_detalhe("source_contract_changed", f"Evento {event_id}: {exc}"),
+        ) from exc
+    except UfcOfficialError as exc:  # inalcançável / fora do ar -- aqui 502 é verdade
+        raise HTTPException(
+            status_code=502,
+            detail=_detalhe("official_source_unavailable", f"Evento {event_id}: {exc}"),
+        ) from exc
+    return EventSyncReportOut(
+        promoted=relatorio.promoted,
+        without_outcome=relatorio.without_outcome,
+        source_used=relatorio.source_used,
+        quota_calls_spent=relatorio.quota_calls_spent,
+    )
+
+
+catalog_router = APIRouter(prefix="/catalog", tags=["catalog"])
+
+# Contratos de erro do ``discover``. **Sem 409 e sem gate de quota** (D-05): a fonte oficial é
+# gratuita, e aqui não há identificador faltando a resolver -- é este endpoint que o resolve.
+_CATALOG_ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
+    500: {"description": "A fonte oficial mudou de contrato (source_contract_changed)"},
+    502: {"description": "Fonte oficial indisponível (official_source_unavailable)"},
+}
+
+
+def get_official_cache() -> OfficialEventCache:
+    """Dependência: o cache em disco da varredura. Sobreposta nos testes por um ``tmp_path``."""
+    return OfficialEventCache(_OFFICIAL_CACHE_DIR)
+
+
+def get_official_client() -> UfcOfficialClient | None:
+    """Dependência: o cliente da fonte oficial; ``None`` é o modo offline (só o cache).
+
+    Anulável porque ``discover_official_catalog`` já trata ``None`` como "não busque nada" -- o
+    mesmo modo que a CLI oferece por ``--fixture-dir``, e o que os testes usam para varrer um
+    diretório de fixtures sem tocar a rede.
+    """
+    return UfcOfficialClient()
+
+
+@catalog_router.post(
+    "/discover", response_model=CatalogDiscoverReportOut, responses=_CATALOG_ERROR_RESPONSES
+)
+def discover_catalog_endpoint(
+    session: Annotated[Session, Depends(get_session)],
+    cache: Annotated[OfficialEventCache, Depends(get_official_cache)],
+    client: Annotated[UfcOfficialClient | None, Depends(get_official_client)],
+) -> CatalogDiscoverReportOut:
+    """Varre o catálogo oficial e grava ``events.ufc_event_id`` nos eventos que a fonte corrobora.
+
+    Operação de manutenção de **catálogo**, não de um evento: uma execução mapeia **todos** os
+    pendentes da janela, não só o evento que o humano clicou. Custa dezenas de requisições
+    sequenciais, sem paralelismo (decisão do M7, para não parecer abuso da origem), e **zero
+    quota** -- a fonte oficial é gratuita e o gate da Cito não se aplica a ela (RF-09, D-05).
+
+    É este endpoint que desbloqueia os eventos agendados sem identificador, para os quais o
+    ``POST /events/{id}/sync`` responde 409 ``missing_official_id``.
+    """
+    try:
+        relatorio = discover_official_event_ids(session, client=client, cache=cache)
+    except UfcOfficialContractError as exc:
+        raise HTTPException(
+            status_code=500, detail=_detalhe("source_contract_changed", str(exc))
+        ) from exc
+    except UfcOfficialError as exc:  # inalcançável / fora do ar -- aqui 502 é verdade
+        raise HTTPException(
+            status_code=502, detail=_detalhe("official_source_unavailable", str(exc))
+        ) from exc
+    return CatalogDiscoverReportOut(
+        mapped=relatorio.mapped,
+        still_unmapped=relatorio.still_unmapped,
+        requests_spent=relatorio.requests_spent,
+    )
