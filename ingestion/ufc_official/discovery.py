@@ -77,8 +77,9 @@ from __future__ import annotations
 import argparse
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
+from enum import StrEnum
 from itertools import count
 from pathlib import Path
 
@@ -155,6 +156,36 @@ class CatalogScan:
     utc_dated: tuple[tuple[int, str], ...]
 
 
+class NameAlignRefusal(StrEnum):
+    """Por que o nome de um evento casado **não** foi alinhado ao da fonte oficial.
+
+    Motivos separados, nunca num balde só: cada um pede uma ação diferente de quem lê o log.
+    ``FROZEN_SNAPSHOT`` pede esperar (ou rodar com rede, que rebusca sozinho);
+    ``SEEDED_FROM_KAGGLE`` não pede nada -- é política, e permanente enquanto o seed chavear
+    pelo nome; ``NAME_COLLISION`` pede desempate humano entre dois eventos da mesma data.
+    """
+
+    FROZEN_SNAPSHOT = "frozen_snapshot"
+    SEEDED_FROM_KAGGLE = "seeded_from_kaggle"
+    NAME_COLLISION = "name_collision"
+
+
+@dataclass(frozen=True)
+class EventRename:
+    """Uma renomeação de evento, com o nome **antes** e **depois**.
+
+    ``refusal`` é ``None`` em toda entrada de ``DiscoveryReport.renamed`` (foi aplicada) e está
+    sempre preenchido em toda entrada de ``rename_refused``. As duas listas vivem separadas no
+    relatório porque respondem perguntas diferentes -- "o que mudou no acervo?" e "o que a fonte
+    queria mudar e nós recusamos?" --, e colapsá-las esconderia a segunda, que é a acionável.
+    """
+
+    event_id: int
+    before: str
+    after: str
+    refusal: NameAlignRefusal | None = None
+
+
 @dataclass(frozen=True)
 class DiscoveryReport:
     """Cobertura do mapeamento: o que casou, o que não casou e **por quê**.
@@ -192,6 +223,11 @@ class DiscoveryReport:
     unmatched: tuple[tuple[int, str], ...]
     ambiguous: tuple[tuple[int, str], ...]
     utc_dated: tuple[tuple[int, str], ...]
+    # Nomes alinhados ao da autoridade nesta execução, e os que foram recusados com o motivo.
+    # Ortogonais ao casamento: só evento **casado** chega a ser considerado, e um nome recusado
+    # não impede o ``ufc_event_id`` de ser escrito.
+    renamed: tuple[EventRename, ...]
+    rename_refused: tuple[EventRename, ...]
 
     @property
     def matched(self) -> int:
@@ -339,6 +375,7 @@ def discover_official_catalog(
                     for fighter in fight.fighters
                 ),
                 local_date_from_utc=from_utc,
+                from_frozen_snapshot=cache_hit and not is_durable_event_payload(payload),
                 location=event.location_text,
             )
         )
@@ -418,6 +455,108 @@ def _assign_if_changed(event: Event, item: OfficialCatalogItem) -> None:
         event.ufc_event_id = item.event_id
 
 
+# ``source`` da linha cujo nome **não** é realinhável: o seed do Kaggle chaveia o get-or-create
+# em ``(name, date)`` EXATA (``seed_events.load_events``) e o CSV não traz identificador nenhum
+# de reserva -- o nome é a única chave que o criador daquela linha possui.
+_SOURCE_SEM_IDENTIFICADOR = "kaggle"
+
+
+def names_in_use(session: Session) -> dict[tuple[str, date], int]:
+    """``(name, date) -> event_id`` de **todos** os eventos: a chave que o banco torna única.
+
+    Uma consulta, materializada **fora** do laço do mapeamento. Cobre o acervo inteiro, não só a
+    janela: a unicidade de ``uq_event_name_date`` não conhece janela, e um evento de fora dela na
+    mesma data ocuparia a chave do mesmo jeito.
+    """
+    return {
+        (name, event_date): event_id
+        for event_id, name, event_date in session.execute(select(Event.id, Event.name, Event.date))
+    }
+
+
+def _align_event_name(
+    event: Event, item: OfficialCatalogItem, *, in_use: dict[tuple[str, date], int]
+) -> EventRename | None:
+    """Alinha ``event.name`` ao nome da autoridade; devolve a mudança, a recusa, ou ``None``.
+
+    ``None`` significa "nada a fazer": os nomes já coincidem. Não é mudança, não vai para o
+    relatório e **não** produz ``UPDATE`` -- é a mesma disciplina de ``_assign_if_changed``, e é
+    o que torna o rerun gratuito também aqui.
+
+    Os três portões, e em que cada um está chaveado
+    -----------------------------------------------
+    A pergunta não é *"o nome difere?"* -- é *"escrever este nome é seguro e melhor?"*. Os três
+    recusam por razões **mecânicas**, nunca por juízo sobre a qualidade do rótulo:
+
+    1. **A linha veio do seed do Kaggle** (``SEEDED_FROM_KAGGLE``). A regra é "só realinho nome
+       em que o get-or-create do criador não depende". O do Kaggle depende: chaveia em
+       ``(name, date)`` exata, sem identificador de reserva no CSV, então um re-seed inseriria
+       duplicata do evento **e de todas as lutas dele** (``upsert_bout`` chaveia em
+       ``(event_id, par)``, e um ``event_id`` novo parte de índice vazio). Irrecuperável contra
+       cosmético. Os criadores que **não** dependem do nome foram conferidos um a um:
+       ``cito.sync_scheduled.upsert_scheduled_event`` e ``cito.gap_sync.select_gap_events``
+       buscam por identificador exato antes do nome, e ``incremental.upsert_event`` passou a
+       fazê-lo nesta mesma sprint -- era defeito latente, com o identificador à mão e sem uso.
+    2. **O nome veio de retrato congelado** (``FROZEN_SNAPSHOT``). Payload ``Upcoming`` servido
+       do disco é o card de quando o arquivo foi escrito, não o de hoje: o do evento oficial 1339
+       diz ``'UFC Fight Night'`` enquanto a fonte publica ``'UFC Fight Night: Moicano vs.
+       Nolan'``. Escrever o congelado é pior que não escrever por **duas** razões, e a segunda é
+       a que importa: além de perder informação, nome genérico é mais colidível por nome
+       normalizado na janela de ±1 dia, e um item novo do catálogo poderia se grudar ao evento
+       errado. Com rede o caso não acontece -- ``cache.get_or_fetch`` recusa o hit no não-durável
+       e rebusca --, então a recusa é temporária por construção: a execução seguinte alinha.
+    3. **O nome novo já está ocupado na mesma data** (``NAME_COLLISION``). ``events`` tem
+       ``UniqueConstraint("name", "date")``: sem a guarda, a violação apareceria no ``flush`` e
+       derrubaria a execução **inteira**, levando consigo os ``ufc_event_id`` que a mesma
+       transação acabou de escrever. Medido em 2026-10-16: zero colisões entre as 38 renomeações
+       propostas -- a guarda troca um defeito que mata a execução por uma recusa nomeada.
+
+    ``source`` **não muda** em nenhum caminho: é a origem da LINHA, não do campo (CLAUDE.md), e
+    compor valores é proibido. A procedência do nome fica no log e no relatório.
+    """
+    if event.name == item.name:
+        return None
+
+    proposta = EventRename(event_id=event.id, before=event.name, after=item.name)
+    if event.source == _SOURCE_SEM_IDENTIFICADOR:
+        return replace(proposta, refusal=NameAlignRefusal.SEEDED_FROM_KAGGLE)
+    if item.from_frozen_snapshot:
+        return replace(proposta, refusal=NameAlignRefusal.FROZEN_SNAPSHOT)
+    ocupante = in_use.get((item.name, event.date))
+    if ocupante is not None and ocupante != event.id:
+        return replace(proposta, refusal=NameAlignRefusal.NAME_COLLISION)
+
+    # A chave velha é liberada e a nova ocupada, para que duas renomeações da mesma data não
+    # colidam entre si. ``pop`` tolerante: a ausência da chave velha não é motivo para derrubar
+    # a execução, e o unico efeito de remove-la e' liberar o lugar.
+    in_use.pop((event.name, event.date), None)
+    in_use[(item.name, event.date)] = event.id
+    event.name = item.name
+    return proposta
+
+
+# O que fazer diante de cada recusa. Mora junto do log porque é mensagem para humano, e separado
+# do enum porque o enum é o **fato** e isto é a orientação -- um dia a orientação muda e o fato
+# não.
+_RENAME_REFUSAL_HINT: dict[NameAlignRefusal, str] = {
+    NameAlignRefusal.SEEDED_FROM_KAGGLE: (
+        "A linha veio do seed do Kaggle, cujo get-or-create chaveia em (name, date) EXATA sem "
+        "identificador de reserva: renomeá-la faria um re-seed inserir duplicata do evento e de "
+        "todas as lutas dele. Nada a fazer -- é política, não falha."
+    ),
+    NameAlignRefusal.FROZEN_SNAPSHOT: (
+        "O nome da fonte veio de um retrato CONGELADO em disco (payload 'Upcoming' de quando o "
+        "arquivo foi escrito), não do que ela publica hoje. Rode com rede: o predicado de "
+        "durabilidade rebusca o provisório sozinho e a execução seguinte alinha o nome fresco."
+    ),
+    NameAlignRefusal.NAME_COLLISION: (
+        "Outro evento da MESMA data já ocupa esse nome, e events tem UniqueConstraint(name, "
+        "date): escrever violaria a chave e derrubaria a execução inteira. O desempate é humano "
+        "-- confira se os dois eventos não são o mesmo evento duplicado."
+    ),
+}
+
+
 def _log_coverage(report: DiscoveryReport) -> None:
     """Emite o relatório de cobertura via ``logging`` (``print`` é proibido, regra T20)."""
     logger.info(
@@ -485,6 +624,24 @@ def _log_coverage(report: DiscoveryReport) -> None:
             name,
             event_id,
         )
+    for rename in report.renamed:
+        logger.info(
+            "Evento id %d RENOMEADO para o nome da autoridade: %r -> %r. A fonte oficial é a "
+            "autoridade do nome de exibição; 'source' da linha NÃO muda (é a origem da linha, "
+            "não do campo).",
+            rename.event_id,
+            rename.before,
+            rename.after,
+        )
+    for rename in report.rename_refused:
+        logger.warning(
+            "Evento %r (id %d) NÃO renomeado para %r (%s). %s",
+            rename.before,
+            rename.event_id,
+            rename.after,
+            rename.refusal,
+            _RENAME_REFUSAL_HINT[rename.refusal] if rename.refusal is not None else "",
+        )
 
 
 def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryReport:
@@ -502,6 +659,8 @@ def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryRepo
     events = select_window_events(session)
     # Uma consulta, FORA do laço: por evento seriam ~641 por execução (N+1).
     rosters = persisted_rosters(session, events)
+    # Idem, e cobrindo o acervo inteiro: a chave única do banco não conhece a janela.
+    in_use = names_in_use(session)
 
     matched_by_name = 0
     matched_by_roster: list[tuple[int, str]] = []
@@ -509,6 +668,8 @@ def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryRepo
     needs_review: list[tuple[int, str]] = []
     unmatched: list[tuple[int, str]] = []
     ambiguous: list[tuple[int, str]] = []
+    renamed: list[EventRename] = []
+    rename_refused: list[EventRename] = []
 
     for event in events:
         candidates = official_event_candidates(event, catalog)
@@ -532,6 +693,11 @@ def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryRepo
         # data e o critério da corroboração são fatos diferentes sobre o mesmo casamento.
         if match.item.local_date_from_utc:
             matched_with_utc_date.append((event.id, event.name))
+        # Depois das categorias do casamento, porque elas reportam o nome **antes** do
+        # alinhamento -- é por ele que quem lê o log reconhece o evento que tinha no acervo.
+        rename = _align_event_name(event, match.item, in_use=in_use)
+        if rename is not None:
+            (rename_refused if rename.refusal is not None else renamed).append(rename)
 
     report = DiscoveryReport(
         catalog_items=len(catalog),
@@ -545,6 +711,8 @@ def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryRepo
         unmatched=tuple(unmatched),
         ambiguous=tuple(ambiguous),
         utc_dated=scan.utc_dated,
+        renamed=tuple(renamed),
+        rename_refused=tuple(rename_refused),
     )
     _log_coverage(report)
     return report

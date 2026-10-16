@@ -111,6 +111,18 @@ class OfficialCatalogItem:
     # Quem o lê é o relatório da descoberta, para que o casamento assim apareça nomeado em vez
     # de se misturar aos demais. Default ``False`` porque a degradação é a exceção.
     local_date_from_utc: bool = False
+    # ``True`` quando este item foi projetado de um payload **servido do disco** que **não** é
+    # registro durável -- um retrato congelado do evento (``Upcoming``), não o que a fonte
+    # publica hoje. Acontece só no modo offline: com cliente, ``cache.get_or_fetch`` recusa o
+    # hit no não-durável e rebusca, e o item sai fresco.
+    #
+    # Como ``local_date_from_utc``, é flag de **procedência**: o casamento não a lê (a
+    # candidatura e as duas corroborações seguem idênticas) e quem a lê é o alinhamento do nome
+    # na descoberta, que **recusa** escrever a partir de retrato congelado. A diferença em
+    # relação à data é que ali a degradação tem dois mecanismos compensatórios (janela de ±1 dia
+    # e corroboração obrigatória) e aqui o nome iria direto para ``events.name``, sem nenhum.
+    # Default ``False`` porque o congelado é a exceção.
+    from_frozen_snapshot: bool = False
     # Texto do local, já composto (``UfcOfficialEvent.location_text``). O casamento **não** o lê
     # -- quem o consome é a criação de evento (``ufc_official.event_sync``), que precisa dele
     # para a linha nova não nascer com ``location`` nula. Opcional porque o casamento, que é o

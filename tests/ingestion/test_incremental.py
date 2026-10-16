@@ -36,6 +36,7 @@ from ingestion.cito.client import (
 )
 from ingestion.cito.dto import CitoBout, CitoBoutStats, CitoCorner, CitoEvent
 from ingestion.incremental import (
+    _resolve_event_db_id,
     main,
     map_bout_core,
     resolve_call_budget,
@@ -175,6 +176,71 @@ def test_upsert_event_e_idempotente(db_session: Session) -> None:
     assert first == 1
     assert second == 0
     assert db_session.scalar(select(func.count()).select_from(Event)) == 1
+
+
+def test_upsert_event_reencontra_pelo_cito_event_id_com_nome_divergente(
+    db_session: Session,
+) -> None:
+    """O identificador exato vence o nome: nome realinhado à fonte oficial não duplica.
+
+    A chave por nome normalizado **não** absorve pontuação nem sufixo de confronto
+    (``normalize_name`` preserva pontuação), então um evento cujo nome foi realinhado ao da
+    fonte oficial deixaria de ser encontrado e nasceria duplicado -- junto com todas as lutas
+    dele, porque ``upsert_bout`` chaveia em ``(event_id, par)`` e um ``event_id`` novo tem
+    índice vazio. O ``cito_event_id`` está no DTO e é o que um rerun encontra.
+    """
+    db_session.add(
+        Event(
+            name="UFC 319: Du Plessis vs. Chimaev",
+            date=date(2025, 8, 16),
+            location="Chicago, Illinois, USA",
+            source="cito",
+            cito_event_id=_EVENT_ID,
+        )
+    )
+    db_session.flush()
+
+    inserted = upsert_event(db_session, _cito_event(name="UFC 319: Du Plessis vs Chimaev"))
+
+    assert inserted == 0
+    assert db_session.scalar(select(func.count()).select_from(Event)) == 1
+
+
+def test_upsert_event_grava_o_cito_event_id_na_insercao(db_session: Session) -> None:
+    """A linha nova nasce com o identificador do DTO -- é o que o rerun vai procurar.
+
+    Sem isto, a busca por identificador nunca encontraria a linha que este próprio upsert
+    criou, e a idempotência seguiria dependendo só do nome.
+    """
+    assert upsert_event(db_session, _cito_event()) == 1
+
+    (event,) = db_session.scalars(select(Event)).all()
+    assert event.cito_event_id == _EVENT_ID
+
+
+def test_resolve_event_db_id_reencontra_pelo_cito_event_id_com_nome_divergente(
+    db_session: Session,
+) -> None:
+    """A resolução pós-upsert usa a mesma chave do upsert -- identificador antes do nome.
+
+    As duas têm de concordar: se o upsert reencontra por identificador e a resolução só sabe
+    procurar por nome, ela levanta ``RuntimeError`` logo depois de o upsert ter acertado.
+    """
+    db_session.add(
+        Event(
+            name="UFC 319: Du Plessis vs. Chimaev",
+            date=date(2025, 8, 16),
+            location=None,
+            source="cito",
+            cito_event_id=_EVENT_ID,
+        )
+    )
+    db_session.flush()
+    (persistido,) = db_session.scalars(select(Event)).all()
+
+    resolvido = _resolve_event_db_id(db_session, _cito_event(name="UFC 319: Du Plessis vs Chimaev"))
+
+    assert resolvido == persistido.id
 
 
 def test_upsert_event_nao_duplica_cross_source_com_grafia_divergente(db_session: Session) -> None:
