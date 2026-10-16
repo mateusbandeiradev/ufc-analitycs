@@ -188,7 +188,7 @@ def promote_event_bouts(
         )
 
     official = load_official()
-    por_chave = _fights_by_name_key(official)
+    por_chave = fights_by_name_key(official)
 
     # FASE 1 -- casar e traduzir TUDO. Nenhuma atribuição acontece neste laço (D-P7).
     traduzidas: list[_TranslatedBout] = []
@@ -283,7 +283,7 @@ def scheduled_bouts_by_name(session: Session, event_id: int) -> list[ScheduledBo
     return list(por_luta.values())
 
 
-def _fights_by_name_key(official: UfcOfficialEvent) -> dict[frozenset[str], UfcOfficialFight]:
+def fights_by_name_key(official: UfcOfficialEvent) -> dict[frozenset[str], UfcOfficialFight]:
     """Indexa o card da fonte pelo par **não-ordenado** de nomes normalizados (D-P6).
 
     É o par que resolve o homônimo: o nome sozinho não distingue os dois ``Bruno Silva``, mas
