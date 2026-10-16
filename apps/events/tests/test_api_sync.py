@@ -454,7 +454,7 @@ def _card_oficial_sem_desfecho_na_ultima_luta() -> UfcOfficialEvent:
     return parse_event(bruto, event_id=_EVENT_ID)
 
 
-def _desfechos_da_cito_para_a_ultima_luta() -> CitoEventOutcomes:
+def _bruto_da_cito_para_a_ultima_luta() -> dict[str, object]:
     """O card verbatim da Cito, com os cantos da última luta renomeados para os de UFC 282.
 
     A captura é a de um Fight Night real (13 lutas, forma verbatim); o que muda são **só os
@@ -465,9 +465,13 @@ def _desfechos_da_cito_para_a_ultima_luta() -> CitoEventOutcomes:
 
     O ``winnerFighterSlug`` da captura aponta para o segundo canto, que recebe o nome do
     vencedor real daquela luta -- então o vencedor continua saindo do slug, nunca do ``corner``.
+
+    Devolvido **cru** para que o caso de conteúdo recusado possa mutar um campo a mais (o
+    ``method``) antes do DTO: é só assim que a exceção vem da **produção**, no ponto real em que
+    ela é levantada, em vez de ser injetada pelo dublê.
     """
     caminho = Path(__file__).resolve().parents[3] / "tests" / "ingestion" / "fixtures"
-    bruto = json.loads(
+    bruto: dict[str, object] = json.loads(
         (caminho / "event_stats_ufc-fight-night-august-22-2026.json").read_text(encoding="utf-8")
     )
     ultima = _dicionario(_lista(_dicionario(bruto["data"])["bouts"])[-1])
@@ -475,8 +479,32 @@ def _desfechos_da_cito_para_a_ultima_luta() -> CitoEventOutcomes:
     cantos[0]["fighterName"] = _ULTIMA_AZUL
     cantos[1]["fighterName"] = _ULTIMA_VERMELHO
     assert ultima["winnerFighterSlug"] == cantos[1]["fighterSlug"]
+    return bruto
+
+
+def _desfechos_da_cito(bruto: dict[str, object]) -> CitoEventOutcomes:
+    """Leva o bruto pelo caminho real borda -> DTO -> domínio, como o carregador faz."""
     evento = map_stats_to_event(CitoStatsEnvelope.model_validate(bruto).data)
     return CitoEventOutcomes(event=evento, quota_calls_spent=CITO_CALLS_PER_EVENT)
+
+
+def _desfechos_da_cito_para_a_ultima_luta() -> CitoEventOutcomes:
+    """O card da Cito que resolve exatamente a luta que a autoridade deixou sem desfecho."""
+    return _desfechos_da_cito(_bruto_da_cito_para_a_ultima_luta())
+
+
+def _desfechos_da_cito_com_token_de_metodo_inventado() -> CitoEventOutcomes:
+    """O mesmo card, com o ``method`` da última luta trocado por um token fora do mapa.
+
+    É um dos **três** conteúdos que a Cito pode publicar e que o fallback recusa a traduzir
+    (os outros dois: par de nomes duplicado no card e vencedor fora dos cantos persistidos).
+    Os três levantam ``CitoOutcomeError`` na FASE 1 de ``promote_event_bouts_from_cito``, antes
+    da única passagem de escrita -- por isso um caso basta para exercitar o ramo da rota.
+    """
+    bruto = _bruto_da_cito_para_a_ultima_luta()
+    ultima = _dicionario(_lista(_dicionario(bruto["data"])["bouts"])[-1])
+    ultima["method"] = _ROTULO_INVENTADO
+    return _desfechos_da_cito(bruto)
 
 
 def test_luta_sem_desfecho_na_oficial_cai_na_cito_e_declara_o_custo(db_session: Session) -> None:
@@ -549,6 +577,50 @@ def test_falha_da_cito_degrada_para_200_preservando_o_trabalho_da_autoridade(
         if fight_id == _ULTIMA_FIGHT_ID:
             continue
         assert _luta_persistida(db_session, bout_id).status is BoutStatus.COMPLETED
+
+
+def test_conteudo_recusado_da_cito_responde_500_com_codigo_legivel_por_maquina(
+    db_session: Session,
+) -> None:
+    """R-06: ``CitoOutcomeError`` ganha ramo na escada -- 500 ``cito_outcome_rejected``.
+
+    Sem o ramo a exceção subia até o handler default do FastAPI e o corpo saía
+    ``{"detail": "Internal Server Error"}``, **sem** o ``{code, message}`` que a DP-03 fixou
+    para todos os outros erros. A tela acertava a frase de qualquer jeito, porque decide pelo
+    **status** -- acaso feliz, não contrato: era a única exceção nova sem teste de endpoint.
+
+    500 e não 502, pela mesma razão do ``unmapped_outcome_label`` da autoridade: 502 se lê como
+    transitório e convida ao retry, e retry nenhum traduz um token que o nosso mapa não tem --
+    aqui ele ainda custaria quota de novo.
+
+    **Um** código para os três conteúdos recusados (token fora do mapa, par de nomes duplicado,
+    vencedor fora dos cantos) porque a ação humana é a mesma nos três: não reencaminhar, ler a
+    mensagem -- que nomeia evento, luta e o valor ofensor -- e então consertar o mapa ou
+    investigar o card. ``code`` serve a quem **age**.
+
+    O que esta asserção **não** prova é a persistência do trabalho da autoridade: a sessão do
+    request é a transacional do teste, então as promoções estão visíveis com ou sem ``commit``.
+    Quem morde essa metade é ``test_services.py``, onde o ``commit`` é observável.
+    """
+    event_id, bout_ids = _semeia_evento_agendado(db_session, _oficial())
+    fonte = _FonteEspia(
+        official=_card_oficial_sem_desfecho_na_ultima_luta(),
+        cito=_desfechos_da_cito_com_token_de_metodo_inventado(),
+    )
+
+    with _client(db_session, fonte) as client:
+        resposta = client.post(f"/api/v1/events/{event_id}/sync")
+
+    assert resposta.status_code == 500
+    detalhe = resposta.json()["detail"]
+    assert detalhe["code"] == "cito_outcome_rejected"
+    assert _ROTULO_INVENTADO in detalhe["message"]
+    assert str(event_id) in detalhe["message"]
+    assert fonte.consultas_cito == 1
+    # Nada da Cito foi escrito: a FASE 1 do fallback recusa antes da única passagem de escrita.
+    ultima = _luta_persistida(db_session, bout_ids[_ULTIMA_FIGHT_ID])
+    assert ultima.status is BoutStatus.SCHEDULED
+    assert ultima.method is None
 
 
 # --------------------------------------------------------------------------- #

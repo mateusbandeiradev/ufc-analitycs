@@ -493,9 +493,10 @@ def test_luta_persistida_com_um_canto_so_e_pulada_sem_duplicar(
     no card, logo a luta entra em ``NEEDS_REVIEW``. Sem isso, a inserção criaria uma **segunda**
     luta para o mesmo par e a chave natural de ``bouts`` passaria a ter dois donos.
 
-    No acervo real não há nenhuma hoje (medido: 8.926 lutas, todas com exatamente dois cantos),
-    então a guarda é defensiva -- e é a única forma de ela não voltar a ser indetectável, que é
-    o estado em que ``sync_scheduled.reject_half_card`` está (ver o relatório desta correção).
+    No acervo real não há nenhuma hoje (medido: 8.939 lutas, todas com exatamente dois cantos),
+    então a guarda é defensiva. A guarda irmã de ``sync_scheduled.reject_half_card``, que era
+    inalcançável quando este teste nasceu, foi consertada depois (ver
+    ``project/implementations/012-m10-half-persisted.md``).
     """
     official = _oficial(_UPCOMING_EVENT_ID)
     evento = _semeia_evento(db_session, official)

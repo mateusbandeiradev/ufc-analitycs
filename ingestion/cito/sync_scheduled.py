@@ -158,6 +158,11 @@ def persisted_bout_corners(
     **segunda** luta para o mesmo par em vez de reportar meia luta, e a chave natural de
     ``bouts`` passaria a ter dois donos.
 
+    A chave dessa entrada tem **um** elemento, não dois -- o conjunto de ``fighter_id`` da luta.
+    Quem consulta precisa saber disso: ``reject_half_card`` busca por lutador solto justamente
+    porque a busca pelo par exato nunca a alcança. Incluí-la aqui sem alcançá-la lá foi o
+    defeito que a correção de 2026-10-16 fechou.
+
     Materializado **uma vez** por evento (uma consulta), no mesmo padrão de índice pré-computado
     de ``resolve_gap_fighters`` e ``seed_bouts``.
     """
@@ -193,7 +198,12 @@ def reject_half_card(
     2. **os dois cantos no mesmo ``fighter_id``** -- é o furo não óbvio:
        ``upsert_bout_fighter_totals`` indexa por ``fighter_id``, então gravaria **uma** linha e a
        luta nasceria com um canto só, em silêncio;
-    3. **luta já persistida sem os dois cantos** -- meia luta não se completa às cegas.
+    3. **luta já persistida sem os dois cantos** -- meia luta não se completa às cegas. São
+       **duas** buscas no índice, e a segunda é a que importa: pelo par exato (que alcança só o
+       caso degenerado dos dois cantos do mesmo lado) e, falhando ela, por **lutador solto** --
+       porque a entrada de uma luta de um canto só tem chave de UM elemento e a consulta pelo
+       par tem sempre dois. Ver o comentário no corpo para o custo assimétrico que decide a
+       recusa conservadora.
 
     A quarta recusa da RF-32 (luta sem exatamente dois cantos distintos no payload) acontece
     antes, em ``gap_sync.map_bout_blocks``, que a descarta -- quem chama a conta como
@@ -208,7 +218,36 @@ def reject_half_card(
         return ScheduledSkipReason.REPEATED_FIGHTER
 
     existente = persisted.get(frozenset(ids))
-    if existente is not None and existente[1] != {Corner.RED, Corner.BLUE}:
+    if existente is not None:
+        # Par completo persistido. Só é meia luta no caso degenerado dos DOIS cantos no mesmo
+        # lado (``bout_fighters`` é único por ``(bout_id, fighter_id)``, nunca por
+        # ``(bout_id, corner)``), que é o único que esta busca alcança.
+        return (
+            None
+            if existente[1] == {Corner.RED, Corner.BLUE}
+            else ScheduledSkipReason.HALF_PERSISTED
+        )
+
+    # A BUSCA PELO PAR EXATO NÃO ALCANÇA A MEIA LUTA, e é por isso que esta segunda existe.
+    # ``persisted`` chaveia pelo conjunto de ``fighter_id`` da luta, então a entrada de uma luta
+    # de um canto só tem UM elemento -- enquanto a chave de consulta acima tem SEMPRE dois (o
+    # ``len(ids) != 2`` garante). ``frozenset``s de tamanhos diferentes nunca são iguais, logo a
+    # recusa ficou inalcançável justamente para o caso que ``persisted_bout_corners`` indexa de
+    # propósito, e o upsert inseria uma SEGUNDA luta para a mesma chave natural de ``bouts``.
+    #
+    # A recusa é CONSERVADORA e assumidamente aproximada: meia luta tem um canto só, então o
+    # adversário pretendido é desconhecido e a meia luta de X casa com qualquer par que contenha
+    # X. Não há com que corroborar -- ``bouts`` não persiste identificador de luta da Cito, e
+    # ``bout_order`` é nulo em todo caminho que não seja este módulo (serviria só para as meias
+    # lutas que ele mesmo criou, as que menos precisam da guarda); pagar chamada de perfil é
+    # proibido (teto 0) e não ajudaria, porque a meia luta está no NOSSO banco, não no payload.
+    # Decide o custo assimétrico: o falso positivo custa um aviso e uma luta não persistida,
+    # reversível no rerun e de graça em quota; o falso negativo custa chave natural com dois
+    # donos, que nada reconcilia e que o incremental também não vê
+    # (``_existing_bout_index`` descarta luta de um canto só). Mesma disciplina de
+    # ``ufc_official.fighter_ids.consolidate_observations``: diante de ambiguidade, não escreve
+    # e reporta -- nunca escolhe por desempate.
+    if any(frozenset({fighter_id}) in persisted for fighter_id in ids):
         return ScheduledSkipReason.HALF_PERSISTED
     return None
 

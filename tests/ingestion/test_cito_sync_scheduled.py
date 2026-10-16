@@ -169,6 +169,50 @@ def _bout(bout_id: str, *slugs: str) -> CitoBout:
     return CitoBout(bout_id=bout_id, corners=corners)  # type: ignore[arg-type]  # o teste controla o par
 
 
+def _semear_evento(session: Session, nome: str = "UFC Fight Night: Teste") -> Event:
+    """Evento persistido mínimo, só para dar um ``event_id`` às lutas da guarda."""
+    evento = Event(name=nome, date=date(2026, 10, 31), source="cito")
+    session.add(evento)
+    session.flush()
+    return evento
+
+
+def _semear_lutador(session: Session, nome: str) -> Fighter:
+    """Lutador persistido mínimo, com a chave de dedup coerente com o nome."""
+    lutador = Fighter(
+        name=nome,
+        name_normalized=normalize_name(nome),
+        nickname=None,
+        date_of_birth=None,
+        wins=0,
+        losses=0,
+        draws=0,
+        source="cito",
+    )
+    session.add(lutador)
+    session.flush()
+    return lutador
+
+
+def _semear_luta(session: Session, event_id: int, *cantos: tuple[int, Corner]) -> int:
+    """Luta agendada com EXATAMENTE os cantos dados; devolve o ``bout_id``.
+
+    Existe para que a meia luta nasça **na fixture**, nunca no banco de desenvolvimento: o
+    acervo não tem nenhuma (medido em 2026-10-16: 8.939 lutas, **todas** com ``{red, blue}``,
+    e nenhuma com os dois cantos do mesmo lado). O defeito que estes testes cercam é de lógica
+    e de confiança no teste, não de dado.
+    """
+    luta = Bout(event_id=event_id, status=BoutStatus.SCHEDULED, source="cito")
+    session.add(luta)
+    session.flush()
+    for fighter_id, corner in cantos:
+        session.add(
+            BoutFighter(bout_id=luta.id, fighter_id=fighter_id, corner=corner, source="cito")
+        )
+    session.flush()
+    return luta.id
+
+
 def test_reject_libera_a_luta_valida() -> None:
     """Dois cantos distintos, os dois resolvidos, sem luta persistida: escreve."""
     bout = _bout("1", "dan-hooker", "salahdine-parnasse")
@@ -198,18 +242,94 @@ def test_reject_recusa_quando_um_canto_nao_resolveu() -> None:
     assert reject_half_card(bout, ids, {}) is ScheduledSkipReason.AMBIGUOUS_FIGHTER
 
 
-def test_reject_recusa_luta_ja_persistida_com_um_canto_so() -> None:
-    """Meia luta persistida não se completa às cegas: reporta.
+def test_reject_recusa_luta_persistida_com_os_dois_cantos_do_mesmo_lado() -> None:
+    """Par completo cujos dois cantos são ``red``: chave de **dois**, valor diferente de
+    ``{red, blue}``.
 
-    Sem esta recusa, o upsert inseriria uma **segunda** luta para o mesmo par -- é o que
-    aconteceria se o índice de persistidos descartasse a luta degenerada, como
-    ``incremental._existing_bout_index`` faz.
+    Este é o caso que o dicionário literal representa -- e **não** o da luta de um canto só,
+    como o docstring anterior afirmava. A distinção importa porque era ela que escondia o
+    defeito: a chave de consulta tem sempre dois elementos (o ``len(ids) != 2`` logo acima
+    garante), então só este caso a alcançava, e a meia luta -- chave de **um** -- nunca.
+
+    A forma não é inventada: ``test_persisted_bout_corners_indexa_os_dois_cantos_do_mesmo_lado``
+    prova que a indexadora real a produz, porque ``bout_fighters`` é único por
+    ``(bout_id, fighter_id)``, nunca por ``(bout_id, corner)``.
     """
     bout = _bout("1", "dan-hooker", "salahdine-parnasse")
     ids = {"dan-hooker": 1, "salahdine-parnasse": 2}
     persistida = {frozenset({1, 2}): (99, frozenset({Corner.RED}))}
 
     assert reject_half_card(bout, ids, persistida) is ScheduledSkipReason.HALF_PERSISTED
+
+
+def test_reject_recusa_meia_luta_vinda_da_indexadora_real(db_session: Session) -> None:
+    """A junta que faltava: o índice **real** de uma meia luta tem de alcançar a recusa.
+
+    Havia dois verdes, cada um provando metade -- a indexadora **inclui** a luta de um canto só
+    (``test_persisted_bout_corners_indexa_a_luta_de_um_canto_so``) e a recusa dispara para um
+    dicionário montado à mão --, e nenhum provando que uma alcança a outra. Na junta, não
+    alcançava: ``persisted.get(frozenset(ids))`` consulta com **dois** elementos e a entrada de
+    meia luta tem **um**; ``frozenset``s de tamanhos diferentes nunca são iguais.
+
+    Por isso este teste passa o resultado de ``persisted_bout_corners`` adiante em vez de montar
+    a forma: um teste que monte o dicionário fecha o defeito de lógica e deixa vivo o de
+    confiança -- e foi o segundo que permitiu o primeiro durar.
+    """
+    evento = _semear_evento(db_session)
+    klein = _semear_lutador(db_session, "Nick Klein")
+    hooker = _semear_lutador(db_session, "Dan Hooker")
+    _semear_luta(db_session, evento.id, (klein.id, Corner.RED))
+
+    persistida = persisted_bout_corners(db_session, evento.id)
+
+    bout = _bout("13096", "nick-klein", "dan-hooker")
+    ids = {"nick-klein": klein.id, "dan-hooker": hooker.id}
+    assert reject_half_card(bout, ids, persistida) is ScheduledSkipReason.HALF_PERSISTED
+
+
+def test_reject_recusa_par_cujo_lutador_tem_meia_luta_de_outro_pareamento(
+    db_session: Session,
+) -> None:
+    """A recusa é **conservadora** e assumidamente aproximada -- por custo assimétrico.
+
+    Meia luta tem um canto só, então o adversário pretendido é **desconhecido**: a meia luta de
+    Klein casa com qualquer par que contenha Klein. Aqui a meia luta persistida é de Klein e o
+    par do payload é Klein vs Hooker, que pode não ser o pareamento daquela meia luta -- e a
+    recusa ainda é a resposta certa, por duas razões que saem do código:
+
+    1. **Não há com que corroborar.** O dado que desambiguaria é a identidade do adversário, que
+       a meia luta por definição não tem. ``bouts`` não persiste identificador de luta da Cito
+       (ver ``apps.bouts.models.Bout``), e ``bout_order`` é nulo em todo caminho que não seja
+       este módulo -- a corroboração valeria só para as meias lutas que ele mesmo criou,
+       justamente as que não precisam da guarda. Pagar chamada de perfil é proibido (teto 0) e
+       nem ajudaria: a meia luta está no NOSSO banco, não no payload.
+    2. **O custo é assimétrico.** O falso positivo custa uma linha de aviso e uma luta não
+       persistida -- reversível no rerun, depois que o humano conserta a meia luta, e de graça
+       em quota. O falso negativo custa uma **segunda** luta para a mesma chave natural de
+       ``bouts``: dois donos, nada que reconcilie, e invisível ao incremental, porque
+       ``incremental._existing_bout_index`` também descarta luta de um canto só.
+
+    É a disciplina já firmada em ``ufc_official.fighter_ids.consolidate_observations`` e em
+    ``ufc_official.corner``: diante de ambiguidade, não escreve e reporta -- nunca escolhe por
+    desempate.
+    """
+    evento = _semear_evento(db_session)
+    klein = _semear_lutador(db_session, "Nick Klein")
+    hooker = _semear_lutador(db_session, "Dan Hooker")
+    parnasse = _semear_lutador(db_session, "Salahdine Parnasse")
+    # A meia luta de Klein -- contra ninguém identificável, que é o ponto.
+    _semear_luta(db_session, evento.id, (klein.id, Corner.BLUE))
+    # E uma luta COMPLETA de Hooker vs Parnasse, para provar que a recusa não é indiscriminada.
+    _semear_luta(db_session, evento.id, (hooker.id, Corner.RED), (parnasse.id, Corner.BLUE))
+
+    persistida = persisted_bout_corners(db_session, evento.id)
+
+    ids = {"nick-klein": klein.id, "dan-hooker": hooker.id, "salahdine-parnasse": parnasse.id}
+    assert (
+        reject_half_card(_bout("1", "nick-klein", "dan-hooker"), ids, persistida)
+        is ScheduledSkipReason.HALF_PERSISTED
+    )
+    assert reject_half_card(_bout("2", "dan-hooker", "salahdine-parnasse"), ids, persistida) is None
 
 
 def test_reject_libera_luta_ja_persistida_com_os_dois_cantos() -> None:
@@ -240,33 +360,38 @@ def test_persisted_bout_corners_indexa_a_luta_de_um_canto_so(db_session: Session
 
     Sem ela no índice, o upsert inseriria uma SEGUNDA luta para o mesmo par em vez de reportar
     meia luta -- e a chave natural de ``bouts`` passaria a ter dois donos.
+
+    A chave tem **um** elemento, e é essa a metade que este teste prova. Que o consumidor a
+    alcance é a outra metade, e mora em ``test_reject_recusa_meia_luta_vinda_da_indexadora_real``
+    -- durante a SPEC 011 as duas viveram separadas e a junta ficou sem ninguém.
     """
-    evento = Event(name="UFC Fight Night: Teste", date=date(2026, 10, 31), source="cito")
-    db_session.add(evento)
-    db_session.flush()
-    lutador = Fighter(
-        name="Nick Klein",
-        name_normalized="nick klein",
-        nickname=None,
-        date_of_birth=None,
-        wins=0,
-        losses=0,
-        draws=0,
-        source="cito",
-    )
-    db_session.add(lutador)
-    db_session.flush()
-    luta = Bout(event_id=evento.id, status=BoutStatus.SCHEDULED, source="cito")
-    db_session.add(luta)
-    db_session.flush()
-    db_session.add(
-        BoutFighter(bout_id=luta.id, fighter_id=lutador.id, corner=Corner.RED, source="cito")
-    )
-    db_session.flush()
+    evento = _semear_evento(db_session)
+    lutador = _semear_lutador(db_session, "Nick Klein")
+    luta = _semear_luta(db_session, evento.id, (lutador.id, Corner.RED))
 
     indice = persisted_bout_corners(db_session, evento.id)
 
-    assert indice == {frozenset({lutador.id}): (luta.id, frozenset({Corner.RED}))}
+    assert indice == {frozenset({lutador.id}): (luta, frozenset({Corner.RED}))}
+
+
+def test_persisted_bout_corners_indexa_os_dois_cantos_do_mesmo_lado(db_session: Session) -> None:
+    """Dois lutadores distintos, os dois em ``red``: chave de **dois**, valor ``{red}``.
+
+    Prova que a forma do dicionário literal de
+    ``test_reject_recusa_luta_persistida_com_os_dois_cantos_do_mesmo_lado`` é produzível pela
+    indexadora real: ``bout_fighters`` é único por ``(bout_id, fighter_id)``, então nada no
+    banco impede dois cantos do mesmo lado. É o único caso que a recusa original alcançava --
+    e medir o acervo mostra que ele também não existe nele (zero em 8.939 lutas), então a
+    guarda inteira nasceu sem nenhum caminho exercitado por dado real.
+    """
+    evento = _semear_evento(db_session)
+    klein = _semear_lutador(db_session, "Nick Klein")
+    hooker = _semear_lutador(db_session, "Dan Hooker")
+    luta = _semear_luta(db_session, evento.id, (klein.id, Corner.RED), (hooker.id, Corner.RED))
+
+    indice = persisted_bout_corners(db_session, evento.id)
+
+    assert indice == {frozenset({klein.id, hooker.id}): (luta, frozenset({Corner.RED}))}
 
 
 # --------------------------------------------------------------------------- #
@@ -508,6 +633,41 @@ def test_rerun_do_evento_nao_insere_luta_nem_canto(db_session: Session) -> None:
     assert segundo.bouts.inserted == 0
     assert segundo.bout_fighters_inserted == 0
     assert segundo.fighters_created == 0
+
+
+def test_meia_luta_persistida_nao_ganha_uma_segunda_luta_para_o_mesmo_par(
+    db_session: Session,
+) -> None:
+    """A consequência da guarda, ponta a ponta: o par de uma meia luta não vira duas lutas.
+
+    A meia luta nasce aqui como ela nasceria de verdade -- escrita parcial sobre uma luta já
+    persistida --, e não como dicionário: o canto ``blue`` é removido da luta que a primeira
+    ingestão criou. Com a recusa inalcançável, a segunda ingestão não encontrava a luta pelo par
+    exato, chamava ``upsert_scheduled_bout`` com ``bout_id=None`` e INSERIA uma segunda luta para
+    a mesma chave natural de ``bouts``.
+
+    É também a razão de o defeito ser inócuo hoje em **efeito**: o acervo não tem meia luta
+    (8.939 lutas, todas com ``{red, blue}``), então não há dívida de dado a reparar -- só a
+    guarda e o teste.
+    """
+    item = _item("ufc-fight-night-october-31-2026")
+    primeiro = ingest_scheduled_event(db_session, item)
+    db_session.flush()
+    assert primeiro.bouts.inserted == 1
+    canto_azul = db_session.scalars(
+        select(BoutFighter).where(BoutFighter.corner == Corner.BLUE)
+    ).one()
+    db_session.delete(canto_azul)
+    db_session.flush()
+
+    segundo = ingest_scheduled_event(db_session, item)
+
+    db_session.flush()
+    assert db_session.scalar(select(func.count()).select_from(Bout)) == 1
+    assert db_session.scalar(select(func.count()).select_from(BoutFighter)) == 1
+    assert segundo.bouts.inserted == 0
+    assert segundo.bout_fighters_inserted == 0
+    assert [motivo for _, motivo in segundo.skipped] == [ScheduledSkipReason.HALF_PERSISTED]
 
 
 def test_evento_sem_card_e_persistido_e_reportado(db_session: Session) -> None:

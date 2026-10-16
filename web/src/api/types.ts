@@ -1457,7 +1457,7 @@ export interface operations {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
-            /** @description A fonte publicou desfecho que não se traduz (unmapped_outcome_label) ou mudou de contrato (source_contract_changed): repetir não conserta nenhum dos dois. */
+            /** @description A fonte oficial publicou desfecho que não se traduz (unmapped_outcome_label) ou mudou de contrato (source_contract_changed), ou a Cito publicou conteúdo que o fallback recusa traduzir (cito_outcome_rejected): repetir não conserta nenhum dos três -- e no último ainda custaria quota de novo. As promoções que a fonte oficial já havia feito ficam gravadas. */
             500: {
                 headers: {
                     [name: string]: unknown;

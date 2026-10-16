@@ -392,7 +392,7 @@
             "description": "Event sem ufc_event_id (missing_official_id): chame POST /api/v1/catalog/discover antes. Nenhuma chamada a fonte alguma foi gasta."
           },
           "500": {
-            "description": "A fonte publicou desfecho que n\u00e3o se traduz (unmapped_outcome_label) ou mudou de contrato (source_contract_changed): repetir n\u00e3o conserta nenhum dos dois."
+            "description": "A fonte oficial publicou desfecho que n\u00e3o se traduz (unmapped_outcome_label) ou mudou de contrato (source_contract_changed), ou a Cito publicou conte\u00fado que o fallback recusa traduzir (cito_outcome_rejected): repetir n\u00e3o conserta nenhum dos tr\u00eas -- e no \u00faltimo ainda custaria quota de novo. As promo\u00e7\u00f5es que a fonte oficial j\u00e1 havia feito ficam gravadas."
           },
           "502": {
             "description": "Fonte oficial indispon\u00edvel (official_source_unavailable)"

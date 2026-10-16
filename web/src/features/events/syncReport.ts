@@ -13,10 +13,10 @@ import type { EventSyncReportOut, FeaturesFreshnessOut } from "@/api/schema";
  * legível por máquina, nunca texto).
  *
  * As frases de 500 e 502 nunca coincidem, porque a ação humana é oposta: um
- * "tente de novo" no 500 manda o usuário para um laço que não sai, já que nem
- * `unmapped_outcome_label` nem `source_contract_changed` se resolvem repetindo.
- * Os dois dividem **uma** frase porque a ação é a mesma — distinguir exigiria
- * ler o corpo.
+ * "tente de novo" no 500 manda o usuário para um laço que não sai: nem
+ * `unmapped_outcome_label`, nem `source_contract_changed`, nem
+ * `cito_outcome_rejected` se resolvem repetindo. Os três dividem **uma** frase
+ * porque a ação é a mesma — distinguir exigiria ler o corpo.
  *
  * O **409 que chega aqui** só pode ser o segundo: o primeiro é consumido como
  * protocolo dentro da mutation, que chama o `discover` e repete o `sync`.

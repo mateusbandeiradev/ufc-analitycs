@@ -32,6 +32,7 @@ from ingestion.cito.outcome_fallback import (
     CITO_CALLS_PER_EVENT,
     CitoEventOutcomes,
     CitoFallbackReport,
+    CitoOutcomeError,
     promote_event_bouts_from_cito,
 )
 from ingestion.ufc_official.cache import OfficialEventCache
@@ -147,6 +148,25 @@ def sync_event_outcomes(
     nasceu somente-leitura). Sem ele, o endpoint responderia 200 com a sessão do request
     descartada no teardown e nada gravado. Nos testes a dependência de sessão é sobreposta pela
     sessão transacional da fixture, e este ``commit`` não encerra a transação externa do teste.
+
+    Conteúdo recusado da Cito: commita, depois levanta (R-06 da revisão da SPEC 012)
+    -------------------------------------------------------------------------------
+    ``CitoOutcomeError`` segue **sem** ser degradada -- a DP-07 está certa, e transformá-la em
+    200 viraria "sem desfecho" em silêncio --, mas o ``commit`` da parte da autoridade acontece
+    antes de ela subir. As duas metades do princípio só pareciam em conflito: *não calar o erro*
+    e *não jogar fora escrita correta* são compatíveis nesta ordem.
+
+    É seguro, e a razão está no desenho do fallback, não na simetria: os **três** pontos que
+    levantam ``CitoOutcomeError`` ficam na FASE 1 de ``promote_event_bouts_from_cito`` (traduzir
+    e recusar), antes da única passagem de escrita. Quando a exceção chega aqui, a transação
+    contém só ``insert_missing_bouts`` + ``promote_event_bouts`` -- exatamente o que uma
+    sincronização bem-sucedida da autoridade teria gravado, nada meio-escrito.
+
+    O cliente observa, então: **500** com ``{"code": "cito_outcome_rejected", ...}``, as lutas
+    que a autoridade resolveu **completed** no banco, e as que a Cito resolveria ainda
+    ``scheduled``. Responder erro tendo escrito é deliberado: a escrita é da autoridade e o erro
+    é sobre a *outra* fonte. O segundo clique relê a autoridade de graça, não acha nada novo a
+    promover e torna a levantar -- sem escrever de novo.
     """
     if event.ufc_event_id is None:
         raise MissingOfficialEventIdError(
@@ -161,7 +181,24 @@ def sync_event_outcomes(
     # As lutas que a autoridade não resolveu são exatamente as que a substituta tentaria. É
     # delas que a degradação (DP-07) presta contas quando a Cito falha.
     remanescentes = oficial.without_outcome + oficial.unmatched
-    reserva = _promote_from_cito(session, event, sources, remanescentes=remanescentes)
+    try:
+        reserva = _promote_from_cito(session, event, sources, remanescentes=remanescentes)
+    except CitoOutcomeError as exc:
+        # Levanta alto **e** preserva a escrita da autoridade: ver "Conteúdo recusado da Cito"
+        # na docstring. O log vem ANTES do ``commit`` para que o diagnóstico exista mesmo se o
+        # ``commit`` falhar, e declara o custo que o corpo de erro não tem onde declarar.
+        logger.error(
+            "Evento %d: a Cito publicou conteúdo que o fallback recusa traduzir (%s). As "
+            "promoções da fonte oficial foram COMMITADAS antes de o erro subir -- trabalho "
+            "correto da autoridade não se descarta por conteúdo torto da substituta --, e a "
+            "resposta sai 500: repetir não conserta, e ainda custaria as %d chamada(s) de quota "
+            "que esta tentativa já pagou.",
+            event.id,
+            exc,
+            CITO_CALLS_PER_EVENT,
+        )
+        session.commit()
+        raise
 
     # ``without_outcome`` é a soma do ÚLTIMO relatório (DP-05): quando a Cito foi consultada, as
     # lutas que a autoridade resolveu já saíram de ``scheduled``, então é o relatório dela que
@@ -199,9 +236,10 @@ def _promote_from_cito(
     fora por um soluço da substituta; derrubar faria o retry gastar quota de novo, que é o que o
     gate existe para evitar; e as lutas restantes já são contadas em ``without_outcome``.
 
-    ``CitoOutcomeError`` **não** é capturado de propósito: token de método desconhecido é falha
-    no **conteúdo** que a Cito afirmou, não na disponibilidade dela, e degradá-lo viraria "sem
-    desfecho" em silêncio.
+    ``CitoOutcomeError`` **não** é capturado aqui de propósito: token de método desconhecido é
+    falha no **conteúdo** que a Cito afirmou, não na disponibilidade dela, e degradá-lo viraria
+    "sem desfecho" em silêncio. Quem a vê passar é ``sync_event_outcomes``, que **commita a
+    parte da autoridade e a deixa subir** (R-06) -- erro alto sem descartar escrita correta.
 
     Na degradação, ``quota_calls_spent`` reporta o **teto**, nunca zero: ``CallBudget.charge``
     cobra ANTES do fetch, então se o cliente foi alcançado a chamada já estava paga. Subdeclarar

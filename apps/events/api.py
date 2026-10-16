@@ -62,7 +62,11 @@ from apps.fighters.models import Fighter
 from apps.predictions.schemas import MatchupFighterOut
 from ingestion.cito.cache import EventStatsCache
 from ingestion.cito.client import CallBudget, CitoClient
-from ingestion.cito.outcome_fallback import CITO_CALLS_PER_EVENT, load_cito_outcomes
+from ingestion.cito.outcome_fallback import (
+    CITO_CALLS_PER_EVENT,
+    CitoOutcomeError,
+    load_cito_outcomes,
+)
 from ingestion.ufc_official.cache import OfficialEventCache
 from ingestion.ufc_official.client import UfcOfficialClient
 from ingestion.ufc_official.dto import UfcOfficialContractError, UfcOfficialError
@@ -99,8 +103,11 @@ _SYNC_ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
     },
     500: {
         "description": (
-            "A fonte publicou desfecho que não se traduz (unmapped_outcome_label) ou mudou de "
-            "contrato (source_contract_changed): repetir não conserta nenhum dos dois."
+            "A fonte oficial publicou desfecho que não se traduz (unmapped_outcome_label) ou "
+            "mudou de contrato (source_contract_changed), ou a Cito publicou conteúdo que o "
+            "fallback recusa traduzir (cito_outcome_rejected): repetir não conserta nenhum dos "
+            "três -- e no último ainda custaria quota de novo. As promoções que a fonte oficial "
+            "já havia feito ficam gravadas."
         )
     },
     502: {"description": "Fonte oficial indisponível (official_source_unavailable)"},
@@ -365,6 +372,22 @@ def sync_event_endpoint(
         raise HTTPException(
             status_code=502,
             detail=_detalhe("official_source_unavailable", f"Evento {event_id}: {exc}"),
+        ) from exc
+    except CitoOutcomeError as exc:
+        # FORA da escada acima, e a posição é livre: ``CitoOutcomeError`` desce direto de
+        # ``Exception`` -- não de ``CitoError``, de propósito --, então nenhum dos quatro ramos
+        # anteriores é compatível com ela. Fica por último para não embaralhar a leitura
+        # subtipo-antes-do-pai, que ali **é** load-bearing.
+        #
+        # 500 pela razão do ``unmapped_outcome_label``: repetir não traduz conteúdo que
+        # recusamos, e aqui ainda cobraria quota de novo. **Um** código para os três conteúdos
+        # recusados (token fora do mapa, par de nomes duplicado no card, vencedor fora dos
+        # cantos) porque a ação humana é a mesma nos três, e a mensagem já nomeia qual foi.
+        # A resposta sai 500 **tendo escrito**: o service commitou a parte da autoridade antes
+        # de deixar o erro subir (ver ``sync_event_outcomes``).
+        raise HTTPException(
+            status_code=500,
+            detail=_detalhe("cito_outcome_rejected", f"Evento {event_id}: {exc}"),
         ) from exc
     return EventSyncReportOut(
         promoted=relatorio.promoted,

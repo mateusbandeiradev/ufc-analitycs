@@ -20,14 +20,17 @@ from apps.bouts.models import Bout, BoutFighter
 from apps.events.models import Event
 from apps.events.services import sync_event_outcomes
 from apps.events.tests.test_api_sync import (
+    _ROTULO_INVENTADO,
+    _ULTIMA_FIGHT_ID,
     CITO_SLUG,
     _card_oficial_sem_desfecho_na_ultima_luta,
+    _desfechos_da_cito_com_token_de_metodo_inventado,
     _desfechos_da_cito_para_a_ultima_luta,
     _FonteEspia,
     _semeia_evento_agendado,
 )
 from apps.fighters.models import Fighter
-from ingestion.cito.outcome_fallback import CITO_CALLS_PER_EVENT
+from ingestion.cito.outcome_fallback import CITO_CALLS_PER_EVENT, CitoOutcomeError
 from ingestion.normalize import normalize_name
 from tests.ingestion.test_ufc_official_promotion import _FIGHTS_IN_CARD, _SOURCE, _oficial
 
@@ -182,3 +185,60 @@ def test_evento_sem_cito_slug_pula_o_fallback_sem_409(
     assert relatorio.without_outcome == 1
     assert fonte.consultas_cito == 0
     assert "cito_slug" in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# R-06 -- conteúdo recusado da Cito: levanta alto E preserva o que a autoridade fez
+# --------------------------------------------------------------------------- #
+
+
+def test_conteudo_recusado_da_cito_commita_o_trabalho_da_autoridade_antes_de_levantar(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """R-06: ``CitoOutcomeError`` **sobe** (DP-07), mas não leva a escrita da autoridade com ela.
+
+    As duas metades do princípio, que só pareciam em conflito: *não calar o erro* (a exceção
+    segue subindo, e a rota a traduz em 500) e *não jogar fora escrita correta* (o ``commit``
+    acontece antes). Degradar para 200 era a saída que fechava a primeira metade quebrando a
+    segunda -- viraria "sem desfecho" em silêncio.
+
+    É seguro commitar porque os **três** pontos que levantam ``CitoOutcomeError`` ficam na FASE 1
+    de ``promote_event_bouts_from_cito``, antes da única passagem de escrita: quando a exceção
+    chega aqui, a transação contém só ``insert_missing_bouts`` + ``promote_event_bouts`` -- isto
+    é, exatamente o que uma sincronização bem-sucedida da autoridade teria gravado.
+
+    O espião do ``commit`` é o que torna a asserção não-vazia: a sessão do teste é transacional,
+    então reler o banco mostraria as promoções com ou sem ``commit``. Ele **delega** ao original
+    (precedente: a fachada de ``tests/features/test_cli.py``, que registra a intenção) para que
+    o comportamento de produção siga exercitado.
+    """
+    event_id, bout_ids = _semeia_evento_agendado(db_session, _oficial())
+    evento = _com_cito_slug(db_session, event_id, CITO_SLUG)
+    fonte = _FonteEspia(
+        official=_card_oficial_sem_desfecho_na_ultima_luta(),
+        cito=_desfechos_da_cito_com_token_de_metodo_inventado(),
+    )
+    commits: list[str] = []
+    commit_original = db_session.commit
+
+    def registra_commit() -> None:
+        commits.append("commit")
+        commit_original()
+
+    monkeypatch.setattr(db_session, "commit", registra_commit)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="apps.events.services"),
+        pytest.raises(CitoOutcomeError, match=_ROTULO_INVENTADO),
+    ):
+        sync_event_outcomes(db_session, evento, fonte.sources)
+
+    assert commits == ["commit"]
+    # O custo já pago aparece no log: a Cito cobra ANTES do fetch, e o corpo de erro não tem
+    # onde declarar quota -- subdeclarar custo é o defeito oposto do silêncio.
+    assert str(CITO_CALLS_PER_EVENT) in caplog.text
+    for fight_id, bout_id in bout_ids.items():
+        luta = db_session.get(Bout, bout_id)
+        assert luta is not None
+        esperado = BoutStatus.SCHEDULED if fight_id == _ULTIMA_FIGHT_ID else BoutStatus.COMPLETED
+        assert luta.status is esperado
