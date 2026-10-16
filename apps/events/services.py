@@ -55,10 +55,38 @@ _SEM_FALLBACK = CitoFallbackReport(
 )
 
 SourceUsed = Literal["ufc_official", "cito", "none"]
-"""Qual fonte o clique de fato consultou.
+"""Os três valores de ``source_used``; o significado é ``SOURCE_USED_DESCRIPTION``.
 
 Definido **aqui** e importado pelo schema: um ``Literal`` redigitado nos dois lugares divergiria
-em silêncio (mesmo motivo de ``EventWhen`` viver em ``selectors``).
+em silêncio (mesmo motivo de ``EventWhen`` viver em ``selectors``). A **definição em prosa**
+seguiu pelo mesmo caminho e pela mesma razão -- ver a constante abaixo.
+"""
+
+SOURCE_USED_DESCRIPTION = """\
+A fonte de **menor precedência acionada para resolver desfecho** nesta execução.
+
+"Acionada" significa que havia luta agendada que ela tentaria resolver -- não que ela foi lida.
+A autoridade (fonte oficial) é lida em **toda** execução, de graça e sem quota, para comparar o
+card persistido com o dela; essa leitura, sozinha, não aciona fonte nenhuma.
+
+- ``"ufc_official"``: a autoridade foi acionada, e a substituta não.
+- ``"cito"``: a substituta de menor precedência foi acionada, porque a autoridade não tinha o
+  desfecho de alguma luta. Vale **mesmo quando ela não gravou nada**: uma falha da Cito degrada
+  para 200 (DP-07) e o campo segue ``"cito"``, porque o fato que importa a jusante (ADR 0008) é
+  que este evento *precisou* de dado de menor precedência -- e porque a quota já estava paga.
+- ``"none"``: nenhuma fonte foi acionada, porque o evento não tinha luta agendada. **Não**
+  significa "nenhuma requisição aconteceu".
+
+Este campo é sobre **precedência**, não sobre custo: o custo é ``quota_calls_spent``, ao lado."""
+"""A definição **única** de ``source_used`` -- publicada no OpenAPI, nunca parafraseada.
+
+Vive numa constante, e não num docstring, porque docstring não se publica: o ``description`` do
+campo em ``EventSyncReportOut`` **é** este objeto. A redigitação é que permitiu a deriva da
+ressalva nº 1 da 2ª rodada de revisão da SPEC 012 -- o schema dizia "menor precedência
+consultada", o service dizia "forneceu dado gravado", e **nenhuma das duas** descrevia o
+comportamento (a primeira falha no segundo clique, a segunda falha na degradação da DP-07).
+Quem precisar do significado em outro lugar aponta para cá; guarda em
+``test_contrato_publica_a_definicao_unica_de_source_used``.
 """
 
 
@@ -286,17 +314,17 @@ def _promote_from_cito(
 
 
 def _source_used(*, official_consulted: bool, cito_consulted: bool) -> SourceUsed:
-    """A fonte de **MENOR** precedência que forneceu dado gravado (DP-04).
+    """Deriva ``source_used`` (DP-04). O significado é ``SOURCE_USED_DESCRIPTION``, não daqui.
 
-    "Forneceu dado", não "foi lida": desde a correção da SPEC 012 a autoridade é lida em **todo**
-    clique, para comparar o card persistido com o dela, e reportar ``"ufc_official"`` por causa
-    dessa leitura sugeriria trabalho onde não houve. O custo não fica escondido por isso --
-    ``quota_calls_spent`` declara o gasto ao lado, e a leitura da autoridade é gratuita.
+    O que esta função sabe é a **ordem**: a substituta ganha do que a autoridade fez, porque o
+    valor declara a fonte de menor precedência acionada. O que "acionada" quer dizer está na
+    constante, publicada no contrato -- redigitá-lo aqui foi o defeito, não a cura.
 
-    O ``Literal`` da SPEC tem um valor só e as duas fontes podem escrever no mesmo evento;
-    ``"cito"`` passa a significar "este evento precisou de dado de menor precedência" -- o fato
-    que importa para a ADR 0008. Nada de custo fica escondido, porque ``quota_calls_spent``
-    declara o gasto ao lado.
+    Os dois sinalizadores já carregam a condição: ``official_consulted`` e ``cito_consulted``
+    nascem ``False`` no gate de estado de cada fonte ("não havia o que promover") e ``True``
+    quando havia luta agendada que ela tentaria resolver. Nenhum dos dois conta a leitura que
+    ``insert_missing_bouts`` faz da autoridade em toda execução -- e é essa distinção que o
+    ``Literal`` de um valor só por fonte não poderia expressar sozinho.
     """
     if cito_consulted:
         return "cito"

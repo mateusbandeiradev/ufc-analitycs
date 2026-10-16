@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
 import { describe, expect, it } from "vitest";
 
 import { ApiError } from "@/api/client";
@@ -13,6 +16,55 @@ import {
   EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE,
 } from "@/mocks/eventSync";
 import { FRESH_FEATURES, STALE_FEATURES } from "@/mocks/fighters";
+
+/**
+ * O contrato **publicado** pelo backend, do jeito que o cliente o recebe. O
+ * caminho é montado com `join`, e não com `new URL(..., import.meta.url)`,
+ * porque o Vite reescreve essa forma como URL de asset do servidor de
+ * desenvolvimento -- o `readFileSync` receberia um `http://`.
+ */
+const CONTRATO_PUBLICADO = join(import.meta.dirname, "../../../openapi.json");
+
+function isRegistro(valor: unknown): valor is Record<string, unknown> {
+  return typeof valor === "object" && valor !== null;
+}
+
+/**
+ * A descrição de `source_used` lida do contrato publicado — a definição única
+ * que vive em `apps/events/services.py:SOURCE_USED_DESCRIPTION` e chega aqui
+ * pelo OpenAPI. Lida do JSON, e não do `types.ts` gerado, porque é o JSON que
+ * o backend publica; o `description` não sobrevive como valor em TypeScript.
+ */
+function sourceUsedDescriptionPublicada(): string {
+  const contrato: unknown = JSON.parse(
+    readFileSync(CONTRATO_PUBLICADO, "utf8"),
+  );
+  const caminho = [
+    "components",
+    "schemas",
+    "EventSyncReportOut",
+    "properties",
+    "source_used",
+    "description",
+  ];
+
+  let atual: unknown = contrato;
+  for (const chave of caminho) {
+    if (!isRegistro(atual)) {
+      throw new Error(
+        `O contrato publicado não tem o caminho ${caminho.join(".")}.`,
+      );
+    }
+    atual = atual[chave];
+  }
+
+  if (typeof atual !== "string") {
+    throw new Error(
+      "O contrato publicado não declara a descrição de `source_used`.",
+    );
+  }
+  return atual;
+}
 
 describe("syncErrorMessage — a mensagem pela regra de retry do status", () => {
   it("devolve nulo quando não houve erro", () => {
@@ -141,11 +193,57 @@ describe("syncCostSentence — o custo declarado", () => {
     ).toMatch(/2 chamadas de quota/i);
   });
 
-  it("diz que nenhuma fonte foi consultada quando não houve busca", () => {
+  /*
+    O discriminante deste bloco — e a razão de ele NÃO afirmar a frase.
+
+    `source_used: "none"` diz que nenhuma fonte foi **acionada**; não diz que
+    nenhuma requisição aconteceu. A autoridade é lida em TODA execução, de graça
+    e sem quota, para comparar o card persistido com o dela, e essa leitura
+    sozinha não aciona fonte nenhuma (definição única em
+    `apps/events/services.py:SOURCE_USED_DESCRIPTION`, publicada como o
+    `description` do campo).
+
+    O relatório não tem campo que exponha essa leitura, então a tela não tem
+    como afirmar nada sobre ela: "nenhuma fonte foi consultada" afirmava, em
+    português, um fato que o payload não sustenta e que o humano não tinha como
+    conferir. O que o payload sustenta é o que a frase pode dizer — não havia o
+    que resolver, e a quota não foi gasta.
+
+    Travar a frase literal foi o que permitiu a deriva: o teste afirmava a
+    redação, e a redação podia estar errada sem que nada ficasse vermelho.
+  */
+  it("atribui o custo zero a não haver o que resolver, não a nenhuma consulta ter acontecido", () => {
     const frase = syncCostSentence(EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE);
 
-    expect(frase).toMatch(/nenhuma fonte foi consultada/i);
+    expect(frase).toMatch(/não havia luta agendada/i);
+    expect(frase).toMatch(/quota/i);
     expect(frase).not.toMatch(/cito/i);
+    // Os três verbos afirmam algo sobre a REQUISIÇÃO, e o relatório não diz
+    // nada sobre requisição nenhuma. Qualquer um deles aqui é prosa que mente.
+    expect(frase).not.toMatch(/consultad|requisi|buscad/i);
+  });
+
+  /*
+    A única amarra executável entre a tela e a definição publicada.
+
+    A concordância de duas prosas não é verificável por máquina — este teste não
+    finge que é. Ele pina o que dá: o verbo do contrato ("acionada") é o verbo
+    da tela, e a cláusula do contrato que torna "consultada" falso continua
+    publicada. Se o backend reescrever a definição, isto fica vermelho e obriga
+    a revisitar a frase DE PROPÓSITO, em vez de deixá-la derivar em silêncio
+    como derivou em três lugares.
+
+    O acoplamento é à prosa de uma cláusula, e isso é o limite assumido: a
+    alternativa era não ter guarda alguma.
+  */
+  it("fala de acionamento com o verbo da definição publicada no contrato", () => {
+    const definicao = sourceUsedDescriptionPublicada();
+
+    expect(definicao).toMatch(/acionada/i);
+    expect(definicao).toMatch(/nenhuma requisição aconteceu/i);
+    expect(syncCostSentence(EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE)).toMatch(
+      /acionada/i,
+    );
   });
 });
 

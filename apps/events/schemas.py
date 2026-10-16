@@ -25,11 +25,12 @@ rotula "calculado, não oficial".
 from __future__ import annotations
 
 from datetime import date
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from apps.bouts.enums import BoutMethod, BoutStatus, Corner
-from apps.events.services import SourceUsed
+from apps.events.services import SOURCE_USED_DESCRIPTION, SourceUsed
 from apps.predictions.schemas import MatchupFighterOut
 
 
@@ -182,14 +183,14 @@ class EventSyncReportOut(BaseModel):
     fonte (grafia divergente ou card remontado). O contrato HTTP pede um número só; o log do
     service continua nomeando cada causa.
 
-    ``source_used`` é a fonte de **menor precedência** consultada: a Cito aparece quando este
-    evento precisou de dado de menor precedência (o fato que importa para a ADR 0008), e nada de
-    custo fica escondido porque ``quota_calls_spent`` declara o gasto ao lado.
+    ``source_used`` tem definição **única** em ``services.SOURCE_USED_DESCRIPTION``, publicada
+    como o ``description`` do campo. Não é parafraseada aqui de propósito: a paráfrase é o que
+    deixou o contrato publicado dizer uma coisa e o código fazer outra.
     """
 
     promoted: int  # lutas que viraram ``completed`` nesta execução
     without_outcome: int  # "a fonte não tinha" + "não casou no card"
-    source_used: SourceUsed
+    source_used: Annotated[SourceUsed, Field(description=SOURCE_USED_DESCRIPTION)]
     quota_calls_spent: int  # chamadas à Cito; 0 no caminho da fonte oficial
 
 

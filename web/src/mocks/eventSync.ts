@@ -68,9 +68,14 @@ export const EVENT_SYNC_REPORT_PARTIAL_RERUN_FIXTURE: EventSyncReportOut = {
 };
 
 /**
- * Segundo clique no mesmo evento: sem luta `scheduled` não há o que promover, e
- * o backend **não busca nada** — nem na oficial, nem na Cito. Idempotência por
+ * Segundo clique no mesmo evento: sem luta `scheduled` não há o que promover,
+ * então nenhuma fonte é **acionada** e nenhuma quota é gasta. Idempotência por
  * estado, não por flag.
+ *
+ * `source_used: "none"` **não** quer dizer que nada foi requisitado: a
+ * autoridade é lida neste clique também, de graça, para comparar o card
+ * persistido com o dela (ver o `description` de `source_used` no contrato). A
+ * fixture não tem como mostrar essa leitura, e a tela não tem como afirmá-la.
  */
 export const EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE: EventSyncReportOut = {
   promoted: 0,

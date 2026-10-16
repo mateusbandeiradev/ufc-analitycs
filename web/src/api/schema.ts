@@ -72,9 +72,14 @@ export type CatalogDiscoverReportOut =
   components["schemas"]["CatalogDiscoverReportOut"];
 
 /**
- * Fonte de menor precedência consultada pela sincronização. O contrato declara
- * o enum **inline** no campo, não como schema nomeado, então o tipo é derivado
- * do próprio campo — como `BlockCoverage` já faz. Redigitar
+ * Fonte de menor precedência **acionada** pela sincronização; o significado
+ * completo é o `description` do campo em `EventSyncReportOut`, definido uma vez
+ * em `apps/events/services.py:SOURCE_USED_DESCRIPTION` e deliberadamente não
+ * parafraseado aqui — a paráfrase é o que deixou este alias dizendo
+ * "consultada", palavra que o contrato desautoriza.
+ *
+ * O contrato declara o enum **inline** no campo, não como schema nomeado, então
+ * o tipo é derivado do próprio campo — como `BlockCoverage` já faz. Redigitar
  * `"ufc_official" | "cito" | "none"` deixaria o cliente aceitando um valor que
  * o backend não emite no dia em que a precedência mudar.
  */

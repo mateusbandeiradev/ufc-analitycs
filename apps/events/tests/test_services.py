@@ -74,17 +74,18 @@ def _luta_agendada_fora_do_card(session: Session, event_id: int) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# DP-04 -- ``source_used`` é a fonte de MENOR precedência consultada
+# DP-04 -- a derivação de ``source_used`` (significado: SOURCE_USED_DESCRIPTION)
 # --------------------------------------------------------------------------- #
 
 
-def test_source_used_e_none_quando_nenhuma_fonte_forneceu_dado(db_session: Session) -> None:
+def test_source_used_e_none_quando_nenhuma_fonte_foi_acionada(db_session: Session) -> None:
     """Card completo e nada agendado: ``"none"`` distingue isso de "a fonte não tinha nada".
 
-    ``source_used`` declara qual fonte **forneceu dado gravado**, não qual foi lida -- distinção
-    que passou a ser observável com a correção da SPEC 012: a autoridade é lida em todo clique
-    para comparar o card persistido com o dela, e aqui essa leitura não gravou nada. A **quota**
-    é que continua zerada, e é ela que o gate protege.
+    Nenhuma fonte foi **acionada** -- não havia luta agendada que alguma delas tentaria resolver
+    --, e isso não é "nenhuma requisição aconteceu": a autoridade é lida em toda execução para
+    comparar o card persistido com o dela, e o ``consultas_oficial == 1`` abaixo é essa leitura.
+    A **quota** é que continua zerada, e é ela que o gate protege. Definição única em
+    ``services.SOURCE_USED_DESCRIPTION``.
     """
     official = _oficial()
     event_id, bout_ids = _semeia_evento_agendado(db_session, official)
@@ -125,7 +126,8 @@ def test_source_used_e_cito_quando_a_substituta_foi_necessaria(db_session: Sessi
     """``"cito"`` significa "este evento precisou de dado de menor precedência" (DP-04).
 
     O valor colapsa as duas fontes num rótulo só -- é a forma que a SPEC fixou --, e o par
-    ``(source_used, quota_calls_spent)`` é o que a interface usa para avisar do custo.
+    ``(source_used, quota_calls_spent)`` é o que a interface usa para avisar do custo: este campo
+    é sobre precedência, o outro sobre custo (``services.SOURCE_USED_DESCRIPTION``).
     """
     event_id, _ = _semeia_evento_agendado(db_session, _oficial())
     evento = _com_cito_slug(db_session, event_id, CITO_SLUG)

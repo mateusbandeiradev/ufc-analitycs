@@ -35,7 +35,7 @@ from apps.bouts.enums import BoutMethod, BoutStatus
 from apps.bouts.models import Bout, BoutFighter
 from apps.events.api import get_event_sync_sources
 from apps.events.models import Event
-from apps.events.services import EventSyncSources
+from apps.events.services import SOURCE_USED_DESCRIPTION, EventSyncSources
 from apps.fighters.models import Fighter
 from ingestion.cito.client import CitoError
 from ingestion.cito.dto import CitoStatsEnvelope
@@ -320,8 +320,11 @@ def test_segundo_sync_nao_escreve_nada_e_nao_gasta_quota(db_session: Session) ->
     payload é durável -- e o conserto do cache é o que garante o "quando" (ver
     ``tests/ingestion/test_ufc_official_cache_durabilidade.py``).
 
-    ``source_used`` segue ``"none"``: ele declara qual fonte **forneceu dado gravado**, não qual
-    foi lida. Nada foi gravado no segundo clique.
+    ``source_used`` segue ``"none"``: nenhuma fonte foi **acionada**, porque não havia luta
+    agendada -- e isso não é o mesmo que "nenhuma requisição aconteceu", como o
+    ``consultas_oficial == 2`` logo acima deixa claro. Definição única em
+    ``services.SOURCE_USED_DESCRIPTION``; a concordância entre ela e o contrato publicado tem
+    guarda em ``test_contrato_publica_a_definicao_unica_de_source_used``.
     """
     official = _oficial()
     event_id, _ = _semeia_evento_agendado(db_session, official)
@@ -344,6 +347,61 @@ def test_segundo_sync_nao_escreve_nada_e_nao_gasta_quota(db_session: Session) ->
     assert fonte.consultas_oficial == 2  # uma por clique, nunca duas no mesmo
     assert fonte.consultas_cito == 0
     assert _instantaneo(db_session, event_id) == antes
+
+
+# --------------------------------------------------------------------------- #
+# Definição de ``source_used`` -- o contrato publica a canônica, e o comportamento a confirma
+# --------------------------------------------------------------------------- #
+
+
+def test_contrato_publica_a_definicao_unica_de_source_used(db_session: Session) -> None:
+    """A descrição servida do campo **é** ``SOURCE_USED_DESCRIPTION``, não uma paráfrase dela.
+
+    Defeito que esta guarda fecha (ressalva nº 1 da 2ª rodada de revisão da SPEC 012): o campo
+    tinha **duas** definições em prosa, e **nenhuma das duas** descrevia o comportamento.
+
+    - *"a fonte de menor precedência **consultada**"* -- a que ia ao OpenAPI, e que a tela
+      seguia. Falsa desde que ``insert_missing_bouts`` passou a comparar o card persistido com o
+      da autoridade: ela é requisitada em **toda** execução, e o campo ainda sai ``"none"``. É o
+      contraexemplo que este teste carrega no corpo.
+    - *"a fonte que **forneceu dado gravado**"* -- a do docstring do service. Falsa na degradação
+      da DP-07: a Cito falha, não grava nada, e o campo sai ``"cito"`` (fixado por
+      ``test_falha_da_cito_degrada_para_200_preservando_o_trabalho_da_autoridade``).
+
+    A cura é estrutural, não redacional: a definição existe **uma vez**, em
+    ``apps.events.services.SOURCE_USED_DESCRIPTION``, e o contrato a **publica** -- o
+    ``description`` do campo é aquele objeto, não um texto redigitado no schema. Era a redigitação
+    que permitia a deriva, e é por isso que a asserção é de **igualdade com a constante**: um
+    texto novo escrito só no schema deixa de casar.
+
+    O contraexemplo mora aqui junto de propósito. Ele é o fato que derruba a definição antiga, e
+    quem for reescrever a canônica encontra, no mesmo corpo de teste, o comportamento que a nova
+    redação precisa descrever. A sobreposição com a CA-06 é deliberada: lá a asserção serve à
+    idempotência, aqui ao significado do campo.
+    """
+    official = _oficial()
+    event_id, bout_ids = _semeia_evento_agendado(db_session, official)
+    for bout_id in bout_ids.values():  # card completo: nada a acionar, nada a inserir
+        luta = db_session.get(Bout, bout_id)
+        assert luta is not None
+        luta.status = BoutStatus.COMPLETED
+    db_session.flush()
+    fonte = _FonteEspia(official=official)
+
+    with _client(db_session, fonte) as client:
+        contrato = client.get("/openapi.json").json()
+        resposta = client.post(f"/api/v1/events/{event_id}/sync")
+
+    publicada = contrato["components"]["schemas"]["EventSyncReportOut"]["properties"][
+        "source_used"
+    ]["description"]
+    assert publicada == SOURCE_USED_DESCRIPTION
+    # O contraexemplo: a autoridade FOI requisitada e, ainda assim, nenhuma fonte foi acionada.
+    assert resposta.status_code == 200
+    assert resposta.json()["source_used"] == "none"
+    assert fonte.consultas_oficial == 1
+    assert fonte.consultas_cito == 0
+    assert resposta.json()["quota_calls_spent"] == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -510,9 +568,10 @@ def _desfechos_da_cito_com_token_de_metodo_inventado() -> CitoEventOutcomes:
 def test_luta_sem_desfecho_na_oficial_cai_na_cito_e_declara_o_custo(db_session: Session) -> None:
     """CA-08: a luta que a autoridade não resolveu é promovida pela Cito, com custo declarado.
 
-    ``promoted`` soma as duas fontes; ``source_used`` é ``"cito"`` -- a fonte de **menor**
-    precedência consultada, que é o fato que importa para a ADR 0008 --, e
-    ``quota_calls_spent`` declara o gasto ao lado, então nada de custo fica escondido.
+    ``promoted`` soma as duas fontes; ``source_used`` é ``"cito"`` -- a substituta de menor
+    precedência foi **acionada**, que é o fato que importa para a ADR 0008 (ver
+    ``services.SOURCE_USED_DESCRIPTION``) --, e ``quota_calls_spent`` declara o gasto ao lado,
+    então nada de custo fica escondido.
     """
     event_id, bout_ids = _semeia_evento_agendado(db_session, _oficial())
     fonte = _FonteEspia(

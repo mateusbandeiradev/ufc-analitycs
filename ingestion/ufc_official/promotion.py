@@ -178,7 +178,10 @@ def promote_event_bouts(
     agendadas = scheduled_bouts_by_name(session, event_id)
     if not agendadas:
         logger.info(
-            "Evento %d não tem luta agendada; nada a promover e nada buscado (RF-04).", event_id
+            "Evento %d não tem luta agendada; nada a promover, e a promoção não buscou a fonte "
+            "(RF-04). A autoridade pode já ter sido lida neste mesmo clique, de graça, por quem "
+            "compara o card persistido com o dela.",
+            event_id,
         )
         return EventPromotionReport(
             promoted=(), without_outcome=(), unmatched=(), official_consulted=False

@@ -831,9 +831,9 @@ export interface components {
          *     fonte (grafia divergente ou card remontado). O contrato HTTP pede um número só; o log do
          *     service continua nomeando cada causa.
          *
-         *     ``source_used`` é a fonte de **menor precedência** consultada: a Cito aparece quando este
-         *     evento precisou de dado de menor precedência (o fato que importa para a ADR 0008), e nada de
-         *     custo fica escondido porque ``quota_calls_spent`` declara o gasto ao lado.
+         *     ``source_used`` tem definição **única** em ``services.SOURCE_USED_DESCRIPTION``, publicada
+         *     como o ``description`` do campo. Não é parafraseada aqui de propósito: a paráfrase é o que
+         *     deixou o contrato publicado dizer uma coisa e o código fazer outra.
          */
         EventSyncReportOut: {
             /** Promoted */
@@ -842,6 +842,21 @@ export interface components {
             without_outcome: number;
             /**
              * Source Used
+             * @description A fonte de **menor precedência acionada para resolver desfecho** nesta execução.
+             *
+             *     "Acionada" significa que havia luta agendada que ela tentaria resolver -- não que ela foi lida.
+             *     A autoridade (fonte oficial) é lida em **toda** execução, de graça e sem quota, para comparar o
+             *     card persistido com o dela; essa leitura, sozinha, não aciona fonte nenhuma.
+             *
+             *     - ``"ufc_official"``: a autoridade foi acionada, e a substituta não.
+             *     - ``"cito"``: a substituta de menor precedência foi acionada, porque a autoridade não tinha o
+             *       desfecho de alguma luta. Vale **mesmo quando ela não gravou nada**: uma falha da Cito degrada
+             *       para 200 (DP-07) e o campo segue ``"cito"``, porque o fato que importa a jusante (ADR 0008) é
+             *       que este evento *precisou* de dado de menor precedência -- e porque a quota já estava paga.
+             *     - ``"none"``: nenhuma fonte foi acionada, porque o evento não tinha luta agendada. **Não**
+             *       significa "nenhuma requisição aconteceu".
+             *
+             *     Este campo é sobre **precedência**, não sobre custo: o custo é ``quota_calls_spent``, ao lado.
              * @enum {string}
              */
             source_used: "ufc_official" | "cito" | "none";

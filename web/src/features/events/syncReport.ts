@@ -74,8 +74,16 @@ export function syncOutcomeSentence(report: EventSyncReportOut): string {
  * O custo do clique, declarado. Gasto invisível é o que o gate de quota existe
  * para impedir, então a frase nomeia a fonte **e** o número de chamadas.
  *
- * `source_used` é a fonte de menor precedência consultada: a Cito aparece
- * quando este evento precisou de dado que a autoridade não tinha.
+ * O significado de `source_used` **não** é redigitado aqui: a definição única
+ * vive em `apps/events/services.py:SOURCE_USED_DESCRIPTION` e chega publicada
+ * como o `description` do campo (visível no `src/api/types.ts` gerado). Foi
+ * parafraseá-la em cada camada que deixou três lugares dizendo coisas
+ * diferentes, e **duas delas falsas**, sobre o mesmo campo.
+ *
+ * O que esta função precisa saber é só o que cada valor autoriza a tela a
+ * afirmar: `"none"` autoriza "não havia o que resolver" — e **não** autoriza
+ * "nada foi consultado", porque a autoridade é lida em toda execução, de graça,
+ * sem que isso acione fonte alguma.
  */
 export function syncCostSentence(report: EventSyncReportOut): string {
   switch (report.source_used) {
@@ -86,7 +94,7 @@ export function syncCostSentence(report: EventSyncReportOut): string {
         ? "A Cito foi acionada: 1 chamada de quota gasta."
         : `A Cito foi acionada: ${String(report.quota_calls_spent)} chamadas de quota gastas.`;
     case "none":
-      return "Nenhuma fonte foi consultada, então o clique não custou nada.";
+      return "Nenhuma fonte foi acionada: não havia luta agendada para resolver, e o clique não gastou quota.";
   }
 }
 
