@@ -1032,3 +1032,110 @@ describe("EventPage — o relatório, o badge único e a previsão que não refe
     ).toBeInTheDocument();
   });
 });
+
+/**
+ * O `UFC 332` de card duplo no caminho do 500 que **escreveu**: o POST responde
+ * falha, mas o detalhe seguinte já traz a luta que a fonte oficial promoveu — é
+ * a geometria real do `cito_outcome_rejected`, em que o service commita a parte
+ * da autoridade antes de deixar o erro subir.
+ *
+ * A segunda luta segue agendada (é a que a Cito recusou traduzir), então o
+ * portão do botão continua aberto e a mensagem de erro não desmonta junto com
+ * ele.
+ */
+function servirSyncRecusadoDoUfc332(): {
+  previsoes: () => number;
+  detalhes: () => number;
+} {
+  let promovida = false;
+  let previsoes = 0;
+  let detalhes = 0;
+  server.use(
+    http.get("*/api/v1/events/:id", () => {
+      detalhes += 1;
+      return HttpResponse.json(eventDetailPromocaoParcial(promovida));
+    }),
+    http.get("*/api/v1/predict/event/:id", () => {
+      previsoes += 1;
+      return HttpResponse.json(EVENT_PREDICTION_FIXTURES[801]);
+    }),
+    http.post("*/api/v1/events/:id/sync", () => {
+      promovida = true;
+      return HttpResponse.json(
+        {
+          detail: {
+            code: "cito_outcome_rejected",
+            message: "Evento 801: token de método fora do mapa",
+          },
+        },
+        { status: 500 },
+      );
+    }),
+  );
+  return { previsoes: () => previsoes, detalhes: () => detalhes };
+}
+
+describe("EventPage — o 500 que escreveu antes de falhar", () => {
+  it("mostra a luta promovida junto da mensagem de erro", async () => {
+    /*
+      A tela não afirmava nada falso — exibia a frase certa do 500 —, mas também
+      não refletia a escrita que acabou de acontecer, enquanto o `description` do
+      contrato declara que as promoções ficam gravadas. O vencedor na tela é a
+      prova de que o detalhe refetchou: ele não existe no payload do
+      carregamento.
+    */
+    const espiao = servirSyncRecusadoDoUfc332();
+
+    await sincronizarNaPagina();
+
+    expect(await screen.findByText(/repetir não resolve/i)).toBeInTheDocument();
+    const luta = await screen.findByRole("listitem", {
+      name: /belal muhammad vs shavkat rakhmonov/i,
+    });
+    expect(
+      await within(luta).findByRole("link", {
+        name: /shavkat rakhmonov, vencedor/i,
+      }),
+    ).toBeInTheDocument();
+    expect(espiao.detalhes()).toBe(2);
+  });
+
+  it("não refetcha a previsão do card no caminho do erro", async () => {
+    /*
+      O outro lado do conserto, e o que o torna seguro: invalidar no caminho de
+      erro não pode abrir a torneira que o `exact: true` existe para fechar.
+      `GET /predict/event/{id}` ESCREVE em `bout_predictions` com
+      `source="api"`, sobre as lutas que acabaram de virar realizadas.
+
+      A contagem não é vácuo: a página carrega com luta agendada, então a
+      primeira chamada acontece de fato — o que se afirma é que ela SEGUE sendo
+      uma depois do 500, mesmo com o detalhe refetchado.
+    */
+    const espiao = servirSyncRecusadoDoUfc332();
+
+    await sincronizarNaPagina();
+    await screen.findByText(/repetir não resolve/i);
+    await waitFor(() => {
+      expect(espiao.detalhes()).toBe(2);
+    });
+
+    expect(espiao.previsoes()).toBe(1);
+    await waitFor(() => {
+      expect(espiao.previsoes()).toBe(1);
+    });
+  });
+
+  it("não exibe relatório de sincronização quando a resposta foi de falha", async () => {
+    // O recibo pertence ao `onSynced`, que segue no `onSuccess`: no erro não
+    // existe relatório, e a defasagem é derivada do `promoted` que não veio.
+    servirSyncRecusadoDoUfc332();
+
+    await sincronizarNaPagina();
+
+    expect(await screen.findByText(/repetir não resolve/i)).toBeInTheDocument();
+    expect(
+      screen.queryByText(/luta promovida a realizada/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/dado defasado/i)).not.toBeInTheDocument();
+  });
+});

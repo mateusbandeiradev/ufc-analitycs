@@ -61,21 +61,30 @@ export function useEventSync(
       }
     },
     onSuccess: (report) => {
+      // O recibo é içado só aqui, e não no `onSettled`: no caminho de erro não
+      // existe relatório, e inventar um afirmaria números que a API não devolveu.
+      onSynced(report);
+    },
+    onSettled: () => {
+      setPhase("idle");
+      /*
+        Invalidar em AMBOS os caminhos, não só no sucesso: o 500
+        `cito_outcome_rejected` responde **tendo escrito** — o service commita a
+        parte que a fonte oficial resolveu antes de deixar o erro subir —, então
+        uma invalidação presa ao `onSuccess` deixaria a tela mostrando estado
+        velho ao lado da mensagem de erro correta.
+      */
       void queryClient.invalidateQueries({ queryKey: queryKeys.eventsRoot() });
       /*
-        `exact: true` é load-bearing: sem ele o prefixo ["event", id] casaria
-        ["event", id, "prediction"] e refetcharia `GET /predict/event/{id}` — um
-        GET que ESCREVE em `bout_predictions` com `source="api"`, sobre as lutas
-        que acabaram de virar realizadas.
+        `exact: true` é load-bearing, e no caminho de erro também: sem ele o
+        prefixo ["event", id] casaria ["event", id, "prediction"] e refetcharia
+        `GET /predict/event/{id}` — um GET que ESCREVE em `bout_predictions` com
+        `source="api"`, sobre as lutas que acabaram de virar realizadas.
       */
       void queryClient.invalidateQueries({
         queryKey: queryKeys.event(eventId),
         exact: true,
       });
-      onSynced(report);
-    },
-    onSettled: () => {
-      setPhase("idle");
     },
   });
 

@@ -190,6 +190,109 @@ describe("useEventSync — a guarda contra trabalho duplicado", () => {
   });
 });
 
+/**
+ * O 500 que o backend devolve **tendo escrito**: a fonte oficial promoveu o que
+ * resolveu, a Cito publicou conteúdo que o fallback recusa traduzir, e o service
+ * commita a parte da autoridade antes de deixar o erro subir
+ * (`apps/events/services.py:185-201`, `apps/events/api.py:376-385`).
+ *
+ * O corpo é o real, com o `code` legível por máquina ao lado da prosa: um erro
+ * genérico não distinguiria este caso — justamente o único em que o banco mudou
+ * e a resposta foi de falha.
+ */
+function servirCitoOutcomeRejected(): () => number {
+  let chamadas = 0;
+  server.use(
+    http.post("*/api/v1/events/:id/sync", () => {
+      chamadas += 1;
+      return HttpResponse.json(
+        {
+          detail: {
+            code: "cito_outcome_rejected",
+            message: `Evento ${String(EVENT_ID)}: token de método fora do mapa`,
+          },
+        },
+        { status: 500 },
+      );
+    }),
+  );
+  return () => chamadas;
+}
+
+describe("useEventSync — a invalidação no caminho que escreveu", () => {
+  it("invalida as listas e o detalhe depois do 500, e segue poupando a previsão", async () => {
+    /*
+      O caminho de sucesso já invalidava; o defeito era só aqui. Neste 500 o
+      banco mudou — lutas que a autoridade resolveu ficaram `completed` e as
+      inseridas ficaram `scheduled` —, então uma tela que não refetcha mostra
+      estado velho ao lado da mensagem de erro correta, divergindo do próprio
+      contrato (o `description` do 500 declara que as promoções ficam gravadas).
+
+      O `exact: true` tem de continuar valendo AQUI: invalidar o detalhe por
+      prefixo alcançaria ["event", id, "prediction"] e refetcharia
+      `GET /predict/event/{id}`, que ESCREVE em `bout_predictions`. Consertar a
+      mudez abrindo essa torneira seria inverter o defeito, não fechá-lo.
+    */
+    const chamadas = servirCitoOutcomeRejected();
+    const onSynced = vi.fn<(report: EventSyncReportOut) => void>();
+    const { queryClient, wrapper } = setup();
+
+    const listaProximos = queryKeys.events({
+      when: "upcoming",
+      limit: 10,
+      offset: 0,
+    });
+    const listaRealizados = queryKeys.events({
+      when: "past",
+      limit: 10,
+      offset: 0,
+    });
+    queryClient.setQueryData(listaProximos, { items: [], total: 0 });
+    queryClient.setQueryData(listaRealizados, { items: [], total: 0 });
+    queryClient.setQueryData(queryKeys.latestEvent(), { id: 42 });
+    queryClient.setQueryData(queryKeys.event(EVENT_ID), { id: EVENT_ID });
+    queryClient.setQueryData(queryKeys.eventPrediction(EVENT_ID), {
+      event_id: EVENT_ID,
+    });
+
+    const { result } = renderHook(() => useEventSync(EVENT_ID, onSynced), {
+      wrapper,
+    });
+    act(() => {
+      result.current.start();
+    });
+
+    await waitFor(() => {
+      expect(result.current.error).not.toBeNull();
+    });
+    expect(result.current.error).toMatchObject({ status: 500 });
+
+    await waitFor(() => {
+      expect(
+        queryClient.getQueryState(queryKeys.event(EVENT_ID))?.isInvalidated,
+      ).toBe(true);
+    });
+    // As três sob ["events"]: as duas seções da lista e o último evento da Home.
+    expect(queryClient.getQueryState(listaProximos)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(listaRealizados)?.isInvalidated).toBe(
+      true,
+    );
+    expect(
+      queryClient.getQueryState(queryKeys.latestEvent())?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(queryKeys.eventPrediction(EVENT_ID))
+        ?.isInvalidated,
+    ).toBe(false);
+
+    // O recibo NÃO é içado: no erro não existe relatório, e inventar um seria
+    // afirmar números que o servidor não devolveu.
+    expect(onSynced).not.toHaveBeenCalled();
+    // A contagem não é vácuo: o `sync` disparou uma vez e falhou de fato.
+    expect(chamadas()).toBe(1);
+  });
+});
+
 describe("useEventSync — a invalidação cirúrgica", () => {
   it("invalida as listas e o detalhe, e NÃO a previsão do evento", async () => {
     espionarOrdem({});
