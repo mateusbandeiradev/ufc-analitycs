@@ -770,7 +770,17 @@ def upsert_bout_fighter_totals(
 
 @dataclass(frozen=True)
 class GapEventResult:
-    """O que a ingestão de um evento do gap produziu (base do resumo agregado)."""
+    """O que a ingestão de um evento do gap produziu (base do resumo agregado).
+
+    ``bouts_without_outcome`` lista os ``bouts.id`` que a guarda de desfecho pela metade
+    **recusou promover**. Guarda os ids, e não uma contagem como ``unmatched_stat_lines``,
+    porque a contagem é derivada deles (``len``) e a anomalia aqui é individualmente
+    acionável: o número serve para notar, o id serve para investigar a luta que ficou
+    agendada -- e carregar os dois campos seria guardar o mesmo fato duas vezes. A
+    cardinalidade é limitada pelo card (medido: 6 meias lutas em 1.983), nunca cresce com o
+    acervo. Mesma forma do ``without_outcome`` da guarda irmã em
+    ``ingestion.cito.outcome_fallback``, e do ``events_ambiguous`` do resumo desta execução.
+    """
 
     event_inserted: int
     bouts: TableDelta
@@ -779,6 +789,7 @@ class GapEventResult:
     fighters_created: int
     profile_calls_used: int
     unmatched_stat_lines: int
+    bouts_without_outcome: tuple[int, ...]
     cache_hit: bool
     corner_origins: Mapping[CornerOrigin, int]
 
@@ -822,14 +833,32 @@ def _reject_unknown_methods(item: CitoCatalogItem, bouts: Sequence[CitoBout]) ->
         )
 
 
+class PromotionOutcome(StrEnum):
+    """O que ``_complete_scheduled_bout`` fez com a luta -- as três saídas, nomeadas.
+
+    Substitui o ``bool`` anterior, e a razão é aritmética, não estética: ``False`` significava
+    **duas** coisas incompatíveis -- "a luta já estava realizada" (o no-op correto, caminho das
+    8.939 lutas do acervo) e "eu recusei promover porque o desfecho veio pela metade" (a
+    anomalia). Contar ``not promovido`` contaria o acervo inteiro como anomalia, e é por isso
+    que a guarda só sabia avisar: o valor que ela devolvia não distinguia o normal do anômalo.
+    """
+
+    PROMOTED = "promoted"
+    # Luta ausente ou já ``completed`` -- o no-op correto, não é anomalia.
+    NOT_SCHEDULED = "not_scheduled"
+    # Desfecho pela metade: mesmo vocabulário do balde ``without_outcome`` da guarda irmã em
+    # ``ingestion.cito.outcome_fallback``, porque é a mesma decisão sobre o mesmo dado.
+    WITHOUT_OUTCOME = "without_outcome"
+
+
 def _complete_scheduled_bout(
     session: Session,
     bout_id: int,
     red_fighter_id: int,
     blue_fighter_id: int,
     core: BoutCore,
-) -> bool:
-    """Grava o desfecho numa luta AGENDADA e a promove a ``completed``; diz se promoveu.
+) -> PromotionOutcome:
+    """Grava o desfecho numa luta AGENDADA e a promove a ``completed``; diz o que fez.
 
     É a transição que faltava a partir do M9: a Slice 04 escreve a luta **antes** de ela
     acontecer, e ``upsert_bout`` -- correto para o M1, onde toda luta persistida já tinha
@@ -848,6 +877,11 @@ def _complete_scheduled_bout(
     lutas que entraram corretas, custo que a ausência de dado não justifica; o que não se admite
     é calar.
 
+    Avisar, porém, não bastava: a recusa volta como ``PromotionOutcome.WITHOUT_OUTCOME`` para
+    que o chamador a **conte** em ``GapEventResult.bouts_without_outcome`` -- um ``logger.warning``
+    sozinho é a forma do defeito mais caro do projeto ("o log avisava, ninguém leu"), e das três
+    guardas desta família esta era a única que dependia de alguém ler.
+
     A guarda por round/tempo cobre as **duas** famílias de ausência, e isso é medido, não
     assumido: nas 1.983 lutas de ``.cache/cito/``, 1.977 estão completas, 2 têm método com tempo
     nulo e 4 têm os três nulos -- ``method`` ausente implica round e tempo ausentes em 4 de 4. O
@@ -859,7 +893,7 @@ def _complete_scheduled_bout(
     """
     bout = session.get(Bout, bout_id)
     if bout is None or bout.status is not BoutStatus.SCHEDULED:
-        return False
+        return PromotionOutcome.NOT_SCHEDULED
 
     if core["round"] is None or core["ending_time_seconds"] is None:
         logger.warning(
@@ -872,7 +906,7 @@ def _complete_scheduled_bout(
             core["round"],
             core["ending_time_seconds"],
         )
-        return False
+        return PromotionOutcome.WITHOUT_OUTCOME
 
     # Canto vencedor -> ``fighter_id`` (ausente em empate/no contest, e ``.get`` já devolve
     # ``None`` nesse caso). Local de propósito: ``incremental`` e ``seed_bouts`` mantêm cada
@@ -885,7 +919,7 @@ def _complete_scheduled_bout(
     bout.ending_time_seconds = core["ending_time_seconds"]
     bout.status = BoutStatus.COMPLETED
     logger.info("Luta %d promovida de agendada a realizada com o desfecho da Cito", bout_id)
-    return True
+    return PromotionOutcome.PROMOTED
 
 
 def ingest_gap_event(
@@ -914,6 +948,7 @@ def ingest_gap_event(
     bout_fighters_inserted = 0
     bout_fighters_reused = 0
     unmatched = 0
+    without_outcome: list[int] = []
     corner_origins: Counter[CornerOrigin] = Counter()
     with session.begin_nested():
         stats, cache_hit = cache.get_or_fetch(item.slug, client.fetch_event_stats)
@@ -961,10 +996,13 @@ def ingest_gap_event(
                 core,
             )
             # Transição agendada -> realizada (M9, RF-07). Reusa o ``core`` e os ids já
-            # resolvidos acima; no-op em luta que já veio realizada.
-            _complete_scheduled_bout(
+            # resolvidos acima; no-op em luta que já veio realizada. A recusa por desfecho pela
+            # metade é CONTADA aqui -- o retorno descartado era o que a deixava só no log.
+            promotion = _complete_scheduled_bout(
                 session, bout_db_id, fighter_ids[red.slug], fighter_ids[blue.slug], core
             )
+            if promotion is PromotionOutcome.WITHOUT_OUTCOME:
+                without_outcome.append(bout_db_id)
             if bout_db_id in known_bout_ids:
                 bouts_reused += 1
             else:
@@ -1005,6 +1043,7 @@ def ingest_gap_event(
         fighters_created=fighters_after - fighters_before,
         profile_calls_used=profile_calls,
         unmatched_stat_lines=unmatched,
+        bouts_without_outcome=tuple(without_outcome),
         cache_hit=cache_hit,
         corner_origins=dict(corner_origins),
     )
@@ -1030,6 +1069,11 @@ class GapSyncSummary:
     ``corner_origins`` conta, por ``CornerOrigin``, de onde saiu o canto de cada luta ingerida:
     é o único lugar onde a procedência aparece, já que ``bout_fighters.source`` é ``"cito"`` nos
     dois casos e não a distingue.
+
+    ``bouts_without_outcome`` acumula os ``bouts.id`` que a guarda de desfecho pela metade
+    recusou promover, evento a evento -- a anomalia que antes morria no ``logger.warning`` de
+    ``_complete_scheduled_bout``. Fica no resumo pelo mesmo motivo que ``events_ambiguous``: é
+    lacuna **explícita** que o humano precisa ver, e ``_log_gap_summary`` a imprime.
     """
 
     events_ingested: int
@@ -1040,6 +1084,7 @@ class GapSyncSummary:
     bout_fighters: TableDelta
     rounds_inserted: int
     unmatched_stat_lines: int
+    bouts_without_outcome: tuple[int, ...]
     corner_origins: Mapping[CornerOrigin, int]
     profile_calls_used: int
     stats_calls_used: int
@@ -1067,6 +1112,7 @@ def _log_gap_summary(summary: GapSyncSummary, limit: int) -> None:
         "Resumo do fechamento do gap (source=%s): eventos ingeridos=%d; eventos já presentes=%d; "
         "eventos ambíguos (pulados)=%d; lutadores criados=%d; bouts inseridos=%d; "
         "bout_fighters inseridos=%d; rounds inseridos=%d; cantos não-casados=%d; "
+        "lutas não promovidas por desfecho pela metade=%d %s; "
         "canto real (arte)=%d; canto atribuído (sem arte)=%d; canto atribuído (arte em "
         "conflito)=%d; chamadas de stats=%d; desempates de perfil=%d; "
         "cache hits=%d; chamadas Cito=%d/%d; último persistido=%s; último do catálogo=%s; "
@@ -1080,6 +1126,8 @@ def _log_gap_summary(summary: GapSyncSummary, limit: int) -> None:
         summary.bout_fighters.inserted,
         summary.rounds_inserted,
         summary.unmatched_stat_lines,
+        len(summary.bouts_without_outcome),
+        summary.bouts_without_outcome,
         summary.corner_origins.get(CornerOrigin.ART, 0),
         summary.corner_origins.get(CornerOrigin.ASSIGNED_NO_ART, 0),
         summary.corner_origins.get(CornerOrigin.ASSIGNED_CONFLICTING_ART, 0),
@@ -1145,6 +1193,7 @@ def run_gap_sync(
     bout_fighters_reused = 0
     rounds_inserted = 0
     unmatched = 0
+    without_outcome: list[int] = []
     profile_calls = 0
     stats_calls = 0
     cache_hits = 0
@@ -1177,6 +1226,7 @@ def run_gap_sync(
         bout_fighters_reused += result.bout_fighters.updated
         rounds_inserted += result.rounds_inserted
         unmatched += result.unmatched_stat_lines
+        without_outcome.extend(result.bouts_without_outcome)
         corner_origins.update(result.corner_origins)
         warn_assigned_corners_in_official_window(item.title, item.local_date, result.corner_origins)
         profile_calls += result.profile_calls_used
@@ -1211,6 +1261,7 @@ def run_gap_sync(
         bout_fighters=TableDelta(inserted=bout_fighters_inserted, updated=bout_fighters_reused),
         rounds_inserted=rounds_inserted,
         unmatched_stat_lines=unmatched,
+        bouts_without_outcome=tuple(without_outcome),
         corner_origins=dict(corner_origins),
         profile_calls_used=profile_calls,
         stats_calls_used=stats_calls,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -1632,7 +1633,12 @@ def test_run_gap_sync_warns_when_it_closes_with_an_assigned_corner_in_the_window
 
 
 def _seed_luta_agendada(
-    session: Session, *, status: BoutStatus, source: str, method: BoutMethod | None
+    session: Session,
+    *,
+    status: BoutStatus,
+    source: str,
+    method: BoutMethod | None,
+    cito_slug: str | None = _PAYLOAD_REAL,
 ) -> int:
     """Pré-semeia o evento e a luta principal do payload real, e devolve o ``bout_id``.
 
@@ -1640,13 +1646,16 @@ def _seed_luta_agendada(
     (Hernandez x Rodrigues), para que a chave natural ``(event_id, par não-ordenado)``
     reconcilie com a luta que o ``gap_sync`` vai processar -- sem isso o teste provaria
     apenas que uma luta nova foi inserida, que é o caminho já coberto.
+
+    ``cito_slug=None`` semeia o evento **sem** identificador de catálogo, que é o que o teste
+    do resumo precisa para atravessar ``select_gap_events`` (ver o docstring dele).
     """
     evento = Event(
         name="UFC Fight Night: Hernandez vs Rodrigues",
         date=date(2026, 8, 22),
         location=None,
         source="cito",
-        cito_slug=_PAYLOAD_REAL,
+        cito_slug=cito_slug,
     )
     session.add(evento)
     session.flush()
@@ -1784,3 +1793,145 @@ def test_gap_sync_nao_sobrescreve_o_desfecho_de_luta_ja_realizada(
     assert luta.winner_id is None
     assert luta.round is None
     assert luta.source == "kaggle"
+
+
+# --------------------------------------------------------------------------- #
+# Ressalva nº 3 da auditoria 012 -- a guarda de desfecho pela metade tem de CONTAR.
+# --------------------------------------------------------------------------- #
+
+
+def _fixtures_com_desfecho_pela_metade(tmp_path: Path) -> Path:
+    """Copia o payload real e anula o relógio da luta principal (método publicado, tempo nulo).
+
+    É a forma medida do defeito: nas 1.983 lutas de ``.cache/cito/``, 2 têm método com
+    ``resultTime`` nulo. A meia luta nasce aqui, na fixture -- o acervo não exibe o caso e
+    nenhuma chamada real à Cito é feita.
+    """
+    destino = tmp_path / "fixtures_meia_luta"
+    destino.mkdir()
+    bruto = json.loads((_FIXTURES / f"event_stats_{_PAYLOAD_REAL}.json").read_text())
+    principal = bruto["data"]["bouts"][0]
+    assert principal["method"] is not None
+    principal["resultTime"] = None
+    (destino / f"event_stats_{_PAYLOAD_REAL}.json").write_text(json.dumps(bruto))
+    return destino
+
+
+def test_ingest_gap_event_conta_a_luta_recusada_por_desfecho_pela_metade(
+    db_session: Session, tmp_path: Path
+) -> None:
+    """A recusa sobrevive à execução no ``GapEventResult``, não só no ``logger.warning``.
+
+    Ressalva nº 3 da auditoria 012: a guarda existia, avisava e era testada -- mas o retorno de
+    ``_complete_scheduled_bout`` era **descartado** no único call site e nenhum campo de
+    ``GapEventResult`` registrava a luta pulada. O único vestígio era um log, que é a forma
+    exata do defeito mais caro do projeto (o cache ``bout_features`` velho descartou 21
+    features por meses: "o log avisava, ninguém leu"). As duas guardas irmãs são melhores -- a
+    oficial **levanta**, o ``outcome_fallback`` soma em ``without_outcome``.
+
+    A asserção é de **igualdade com a tupla de um elemento**, não ``>= 1``: das 13 lutas do
+    card, 12 são inseridas novas (já ``completed``) e **não** são recusa. É esse o
+    discriminante que um ``bool`` não conseguia dar -- ``not promovido`` era verdadeiro para as
+    12 também, e somá-lo contaria o acervo inteiro como anomalia.
+    """
+    bout_id = _seed_luta_agendada(
+        db_session, status=BoutStatus.SCHEDULED, source="cito", method=None
+    )
+    cliente = CitoClient(
+        token=settings.cito_api_token,
+        base_url=settings.cito_base_url,
+        fixture_dir=_fixtures_com_desfecho_pela_metade(tmp_path),
+        budget=CallBudget(limit=10),
+    )
+
+    resultado = ingest_gap_event(
+        db_session,
+        _item(_PAYLOAD_REAL),
+        cliente,
+        EventStatsCache(tmp_path / "cache"),
+        today=_HOJE,
+    )
+
+    assert resultado.bouts_without_outcome == (bout_id,)
+    assert db_session.scalar(select(func.count()).select_from(Bout)) == 13
+
+
+def _gap_fixtures_com_desfecho_pela_metade(tmp_path: Path) -> Path:
+    """Conjunto do gap (catálogo + stats) com a meia luta e com a rota até ela aberta.
+
+    Duas mutações, as duas ancoradas em comportamento documentado:
+
+    1. ``resultTime`` da luta principal vai a nulo -- a meia luta (medida no cache local).
+    2. ``eventDate`` sai do item de catálogo, e ``CitoCatalogItem.local_date`` **degrada para a
+       data UTC de ``startsAt``** (2026-08-23), que é um dia à frente da data do payload de
+       stats (2026-08-22). Essa divergência de um dia entre data local e UTC é a do CLAUDE.md,
+       e é o que faz ``select_gap_events`` **não** descartar o evento já persistido: o descarte
+       casa ``(nome normalizado, local_date)``, enquanto ``upsert_event``/``_persisted_event``
+       casam pela data do payload. Sem ela o evento com luta agendada é invisível ao
+       ``run_gap_sync`` (defeito pré-existente, fora do escopo desta correção).
+    """
+    destino = tmp_path / "gap_fixtures_meia_luta"
+    shutil.copytree(_GAP_FIXTURES, destino)
+
+    stats_path = destino / f"event_stats_{_PAYLOAD_REAL}.json"
+    stats = json.loads(stats_path.read_text())
+    principal = stats["data"]["bouts"][0]
+    assert principal["method"] is not None
+    principal["resultTime"] = None
+    stats_path.write_text(json.dumps(stats))
+
+    catalogo_path = destino / "events_catalog_page_1.json"
+    catalogo = json.loads(catalogo_path.read_text())
+    alvos = [item for item in catalogo["data"] if item["slug"] == _PAYLOAD_REAL]
+    assert len(alvos) == 1
+    del alvos[0]["eventDate"]
+    catalogo_path.write_text(json.dumps(catalogo))
+    return destino
+
+
+def test_run_gap_sync_reporta_no_resumo_a_luta_nao_promovida(
+    db_session: Session, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A recusa chega ao humano: atravessa o resumo agregado e sai na linha que a CLI imprime.
+
+    Um campo novo em ``GapEventResult`` que ``run_gap_sync`` descartasse repetiria o defeito
+    uma camada acima -- é por isso que a asserção não para no agregado: ela isola a **linha do
+    resumo** (a única saída que ``main`` produz, via ``_log_gap_summary``) e exige o número e o
+    id lá dentro. Duas armadilhas de teste sem dentes, as duas verificadas por mutação:
+
+    - ``str(bout_id) in caplog.text`` passa **sem** o conserto, porque o ``logger.warning`` por
+      luta já nomeia o ``bout_id`` -- daí filtrar a linha do resumo.
+    - ``str(bout_id) in linha_do_resumo`` passa **sem** o número ser impresso, porque o id é 1 e
+      a linha tem outros "1" ('bouts inseridos=1'). Daí o rótulo e a forma de tupla, que não
+      colidem com nenhum outro trecho da linha.
+    """
+    bout_id = _seed_luta_agendada(
+        db_session,
+        status=BoutStatus.SCHEDULED,
+        source="cito",
+        method=None,
+        cito_slug=None,
+    )
+    orcamento = CallBudget(limit=20)
+    cliente = _ClienteEspiao(
+        fixture_dir=_gap_fixtures_com_desfecho_pela_metade(tmp_path), budget=orcamento
+    )
+
+    with caplog.at_level(logging.INFO, logger="ingestion.cito.gap_sync"):
+        resumo = run_gap_sync(
+            db_session, cliente, orcamento, EventStatsCache(tmp_path / "cache"), today=_HOJE
+        )
+
+    assert resumo.bouts_without_outcome == (bout_id,)
+    linhas = [
+        registro.getMessage()
+        for registro in caplog.records
+        if registro.getMessage().startswith("Resumo do fechamento do gap")
+    ]
+    assert len(linhas) == 1
+    assert "lutas não promovidas por desfecho pela metade=1" in linhas[0]
+    assert f"({bout_id},)" in linhas[0]
+    # A luta segue agendada: contar a recusa não pode virar licença para gravar o campo nulo.
+    luta = db_session.get(Bout, bout_id)
+    assert luta is not None
+    assert luta.status is BoutStatus.SCHEDULED
