@@ -224,8 +224,9 @@ function FaceOffCorner({
 
 /**
  * Os próximos eventos. A `EventList` na variante `upcoming` cuida do estado
- * vazio (catálogo dessincronizado) e do marcador "aguardando sincronização" nas
- * linhas de data já passada — o `gap_sync` é manual, então isso acontece.
+ * vazio (catálogo dessincronizado) e da faixa "Resultado não ingerido ·
+ * Sincronizar" nas linhas de data já passada — a sincronização é manual, então
+ * isso acontece, e agora a linha oferece a ação em vez de prometê-la.
  */
 function UpcomingEventsSection() {
   const query = useEvents({

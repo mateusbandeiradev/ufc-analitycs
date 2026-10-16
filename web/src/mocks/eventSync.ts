@@ -1,0 +1,87 @@
+import type {
+  CatalogDiscoverReportOut,
+  EventSyncReportOut,
+} from "@/api/schema";
+
+/*
+  Fixtures dos relatórios dos dois endpoints de escrita (`POST /events/{id}/sync`
+  e `POST /catalog/discover`), espelhando `EventSyncReportOut` e
+  `CatalogDiscoverReportOut` do contrato.
+
+  As três variantes do relatório de sincronização existem porque a tela diz
+  coisas diferentes em cada uma, e a diferença é de FATO, não de redação: o
+  caminho da autoridade não gasta quota, o da Cito gasta e precisa declarar
+  quanto, e o segundo clique não promove nada (idempotência por estado).
+*/
+
+/**
+ * Caminho da autoridade: uma luta promovida, desfecho vindo da fonte oficial e
+ * **zero** quota gasta. É o relatório do clique comum.
+ */
+export const EVENT_SYNC_REPORT_FIXTURE: EventSyncReportOut = {
+  promoted: 1,
+  without_outcome: 0,
+  source_used: "ufc_official",
+  quota_calls_spent: 0,
+};
+
+/**
+ * Caminho do fallback: a oficial não tinha o desfecho de uma das lutas e a Cito
+ * foi acionada, com **uma** chamada de quota. Gasto invisível é o que o gate
+ * existe para impedir, então a tela nomeia a fonte e o número.
+ */
+export const EVENT_SYNC_REPORT_CITO_FIXTURE: EventSyncReportOut = {
+  promoted: 1,
+  without_outcome: 1,
+  source_used: "cito",
+  quota_calls_spent: 1,
+};
+
+/**
+ * Caminho do fallback que **fecha** o card: a oficial não tinha o desfecho, a
+ * Cito tinha, e nada ficou sem desfecho. É a forma do relatório que faz a linha
+ * migrar para "Realizados" (a partição deriva do `status` da luta) **gastando**
+ * uma chamada de quota — o par de fatos que o recibo tem de sobreviver para
+ * declarar, mesmo quando a seção esvazia.
+ */
+export const EVENT_SYNC_REPORT_CITO_COMPLETO_FIXTURE: EventSyncReportOut = {
+  promoted: 1,
+  without_outcome: 0,
+  source_used: "cito",
+  quota_calls_spent: 1,
+};
+
+/**
+ * **Segundo** clique num evento parcialmente sincronizado: a luta que sobrou
+ * segue agendada, então o backend consulta as fontes de novo — e gasta quota de
+ * novo — mas não promove nada, porque a fonte ainda não publicou o desfecho.
+ *
+ * `promoted: 0` aqui é honesto sobre o banco, e é exatamente o número que faria
+ * uma derivação sem memória reproduzir a linha de base e apagar o aviso de
+ * defasagem que o primeiro clique acendeu.
+ */
+export const EVENT_SYNC_REPORT_PARTIAL_RERUN_FIXTURE: EventSyncReportOut = {
+  promoted: 0,
+  without_outcome: 1,
+  source_used: "cito",
+  quota_calls_spent: 1,
+};
+
+/**
+ * Segundo clique no mesmo evento: sem luta `scheduled` não há o que promover, e
+ * o backend **não busca nada** — nem na oficial, nem na Cito. Idempotência por
+ * estado, não por flag.
+ */
+export const EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE: EventSyncReportOut = {
+  promoted: 0,
+  without_outcome: 0,
+  source_used: "none",
+  quota_calls_spent: 0,
+};
+
+/** Varredura de catálogo: mapeou três dos onze pendentes, sem gastar quota. */
+export const CATALOG_DISCOVER_REPORT_FIXTURE: CatalogDiscoverReportOut = {
+  mapped: 3,
+  still_unmapped: 8,
+  requests_spent: 41,
+};

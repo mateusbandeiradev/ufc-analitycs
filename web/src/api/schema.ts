@@ -66,3 +66,16 @@ export type CommonOpponentBoutOut =
  * resolve por derivação.
  */
 export type BlockCoverage = MatchupBlockInfluenceOut["coverage"];
+
+export type EventSyncReportOut = components["schemas"]["EventSyncReportOut"];
+export type CatalogDiscoverReportOut =
+  components["schemas"]["CatalogDiscoverReportOut"];
+
+/**
+ * Fonte de menor precedência consultada pela sincronização. O contrato declara
+ * o enum **inline** no campo, não como schema nomeado, então o tipo é derivado
+ * do próprio campo — como `BlockCoverage` já faz. Redigitar
+ * `"ufc_official" | "cito" | "none"` deixaria o cliente aceitando um valor que
+ * o backend não emite no dia em que a precedência mudar.
+ */
+export type EventSyncSource = EventSyncReportOut["source_used"];

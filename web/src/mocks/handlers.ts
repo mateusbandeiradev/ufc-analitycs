@@ -9,6 +9,10 @@ import type {
 import { BOUT_DETAIL_FIXTURES, BOUT_FIXTURES } from "@/mocks/bouts";
 import { EVENT_PREDICTION_FIXTURES } from "@/mocks/eventPrediction";
 import {
+  CATALOG_DISCOVER_REPORT_FIXTURE,
+  EVENT_SYNC_REPORT_FIXTURE,
+} from "@/mocks/eventSync";
+import {
   EVENT_DETAIL_FIXTURES,
   EVENT_FIXTURES,
   LATEST_EVENT_FIXTURE,
@@ -139,6 +143,24 @@ export const handlers = [
     }
     return HttpResponse.json(event);
   }),
+
+  /*
+    Sincronização do evento e varredura de catálogo: os dois endpoints de
+    **escrita** do projeto. Handlers padrão porque `setup.ts` roda com
+    `onUnhandledRequest: "error"`: sem eles, qualquer teste que clique no botão
+    quebraria por requisição não tratada — falhando pelo encanamento, e não pelo
+    que afirma.
+
+    O caminho padrão é o feliz (desfecho vindo da autoridade, zero quota). Quem
+    exercita 409, 500, 502 ou o fallback da Cito sobrescreve o handler.
+  */
+  http.post("*/api/v1/events/:id/sync", () =>
+    HttpResponse.json(EVENT_SYNC_REPORT_FIXTURE),
+  ),
+
+  http.post("*/api/v1/catalog/discover", () =>
+    HttpResponse.json(CATALOG_DISCOVER_REPORT_FIXTURE),
+  ),
 
   // Detalhe da luta com stats granulares: 404 quando o id não existe no acervo.
   http.get("*/api/v1/bouts/:id", ({ params }) => {

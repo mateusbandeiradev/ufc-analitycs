@@ -184,7 +184,7 @@ describe("HomePage — tabela de próximos", () => {
     );
   });
 
-  it("marca a linha de próximo cuja data já passou", async () => {
+  it("declara o resultado não ingerido e oferece o botão na linha de data passada", async () => {
     renderHome();
 
     const proximos = await screen.findByRole("region", { name: /próximos/i });
@@ -193,7 +193,10 @@ describe("HomePage — tabela de próximos", () => {
     });
 
     expect(
-      within(linha).getByText(/aguardando sincronização/i),
+      within(linha).getByText(/resultado não ingerido/i),
+    ).toBeInTheDocument();
+    expect(
+      within(linha).getByRole("button", { name: /sincronizar/i }),
     ).toBeInTheDocument();
   });
 

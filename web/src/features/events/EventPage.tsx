@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import {
   AlertTriangle,
@@ -10,12 +10,21 @@ import {
 import { useParams } from "react-router";
 
 import { ApiError } from "@/api/client";
-import type { CardBoutPredictionOut, EventDetailOut } from "@/api/schema";
+import type {
+  CardBoutPredictionOut,
+  EventDetailOut,
+  EventSyncReportOut,
+  FeaturesFreshnessOut,
+} from "@/api/schema";
 import { StaleFeaturesBadge } from "@/components/StaleFeaturesBadge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EventCardSections } from "@/features/events/EventCardSections";
 import { EventHighlightsBlock } from "@/features/events/EventHighlightsBlock";
 import { EventSummaryBlock } from "@/features/events/EventSummaryBlock";
+import { EventSyncButton } from "@/features/events/EventSyncButton";
+import { EventSyncReportNotice } from "@/features/events/EventSyncReportNotice";
+import { freshnessAfterPromotion } from "@/features/events/syncReport";
+import { isAwaitingSync, todayIsoDate } from "@/features/events/syncStatus";
 import { useEvent } from "@/features/events/useEvent";
 import { useEventPrediction } from "@/features/events/useEventPrediction";
 import { formatIsoDate } from "@/lib/format";
@@ -44,6 +53,43 @@ export function EventPage() {
   const temAgendada =
     data?.bouts.some((bout) => bout.status === "scheduled") ?? false;
   const prediction = useEventPrediction(eventId, temAgendada);
+
+  // Relatório do último sync desta página. Vive AQUI, e não dentro do botão:
+  // no sucesso o card deixa de ter luta agendada, o botão desmonta, e um
+  // relatório ancorado nele desapareceria junto.
+  const [report, setReport] = useState<EventSyncReportOut | null>(null);
+
+  /*
+    Lutas promovidas nesta sessão de tela, SOMADAS. O relatório exibido é o do
+    último clique, mas a defasagem acumula: numa promoção parcial o portão
+    continua aberto, e um segundo clique devolve `promoted: 0` honestamente (a
+    idempotência do backend é por estado). Derivar do último relatório faria
+    esse zero reproduzir a linha de base e apagar o aviso enquanto o cache
+    segue defasado na luta que o primeiro clique promoveu.
+
+    A soma não fabrica número: cada `promoted` é um delta medido contra o banco
+    naquela execução, e a linha de base não se move entre cliques — a query da
+    previsão nunca é invalidada (é o que o `exact: true` do hook garante), logo
+    `features_freshness` continua sendo a medição do carregamento. Base
+    congelada + soma de deltas reais = o número que o servidor mediria.
+  */
+  const [promovidas, setPromovidas] = useState(0);
+
+  /*
+    Defasagem do cache as-of, calculada UMA vez para a página toda. Remedir
+    exigiria refetchar `GET /predict/event/{id}`, que escreve em
+    `bout_predictions` — daí a derivação.
+
+    Sem clique nenhum a soma é zero, e a derivação devolve a medida intacta:
+    cache já defasado antes continua avisando. Evento realizado nunca buscou
+    previsão, então `prediction.data` é indefinido e nada renderiza.
+  */
+  const freshness: FeaturesFreshnessOut | null = prediction.data
+    ? freshnessAfterPromotion(prediction.data.features_freshness, promovidas)
+    : null;
+
+  const aguardandoSync =
+    data !== undefined && isAwaitingSync(data.date, todayIsoDate());
 
   // Id de rota inválido (ex.: `/events/abc`): tratado como não encontrado, sem
   // disparar request (o hook fica desabilitado).
@@ -92,7 +138,29 @@ export function EventPage() {
                 modelo.
               </p>
             ) : null}
+            {aguardandoSync && temAgendada ? (
+              <div className="mt-4">
+                <EventSyncButton
+                  eventId={eventId}
+                  onSynced={(sincronizado) => {
+                    setReport(sincronizado);
+                    setPromovidas((total) => total + sincronizado.promoted);
+                  }}
+                />
+              </div>
+            ) : null}
             <div className="mt-5 grid gap-5">
+              {report === null ? null : (
+                <EventSyncReportNotice eventName={data.name} report={report} />
+              )}
+              {/* UMA instância do badge na página: ele saiu de `PredictionStatus`
+                  (que ficou só com carregando e erro) e passou a ser renderizado
+                  fora do portão `temAgendada` — que FECHA quando o sync promove o
+                  card inteiro, levando o aviso embora no instante em que ele
+                  passa a ser verdade. */}
+              {freshness === null ? null : (
+                <StaleFeaturesBadge freshness={freshness} />
+              )}
               {temAgendada ? <PredictionStatus query={prediction} /> : null}
               <EventCardSections
                 bouts={data.bouts}
@@ -123,9 +191,10 @@ function predictionsByBout(
  * se desenha barra, porcentagem nem 50/50 — ausência de opinião do modelo é um
  * estado, não um número.
  *
- * Em sucesso, o que aparece é o aviso de cache defasado, renderizado **na seção
- * que lê o dado defasado** (RF-06 / D-10) e não num banner global: foi assim que
- * o cache por luta escondeu 21 features por meses.
+ * Só carregamento e erro. O aviso de cache defasado **saiu** daqui: ele é único
+ * por tela e é renderizado pela página, fora do portão `temAgendada` — que fecha
+ * quando a sincronização promove o card inteiro, e o aviso tem de continuar na
+ * tela justamente aí, porque foi a promoção que defasou o cache.
  */
 function PredictionStatus({
   query,
@@ -148,7 +217,7 @@ function PredictionStatus({
     );
   }
 
-  return <StaleFeaturesBadge freshness={query.data.features_freshness} />;
+  return null;
 }
 
 /**

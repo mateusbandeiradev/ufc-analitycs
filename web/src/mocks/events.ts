@@ -69,8 +69,8 @@ export const PAST_EVENT_FIXTURES: EventOut[] = [
 /**
  * Data a `days` do dia de hoje, como `YYYY-MM-DD`. As fixtures de `upcoming`
  * precisam de datas **relativas**: uma data fixa no futuro vira passado com o
- * tempo e inverteria o marcador "aguardando sincronização" sem ninguém mexer
- * no teste — o mesmo apodrecimento do teste com id de evento embutido.
+ * tempo e inverteria o portão da faixa de sincronização sem ninguém mexer no
+ * teste — o mesmo apodrecimento do teste com id de evento embutido.
  */
 function isoDateFromToday(days: number): string {
   const d = new Date();
@@ -85,7 +85,8 @@ export const AWAITING_SYNC_EVENT_DATE = isoDateFromToday(-12);
   Acervo por vir (`when=upcoming`), em ordem crescente de data, como o backend
   entrega. O primeiro é o caso medido da DT-1: data **já passada** com o card
   inteiro ainda `scheduled`, porque o `gap_sync` é manual. Ele aparece em
-  "Próximos" com o marcador "aguardando sincronização". O último é o `UFC 335`,
+  "Próximos" com a faixa "Resultado não ingerido · Sincronizar". O último é o
+  `UFC 335`,
   no acervo **sem nenhuma luta**.
 */
 export const UPCOMING_EVENT_FIXTURES: EventOut[] = [
@@ -455,6 +456,105 @@ export function eventDetailSemCantoAzul(): EventDetailOut {
   };
 }
 
+/**
+ * O `UFC 332` **depois** de sincronizado: a luta agendada virou `completed`,
+ * com método, round e tempo, e o vencedor é **Shavkat Rakhmonov, do canto
+ * azul**.
+ *
+ * O canto azul não é detalhe de fixture: 99,7% dos vencedores do acervo estão no
+ * vermelho, então uma tela que presumisse o canto em vez de ler `winner_id`
+ * acertaria quase sempre e erraria exatamente aqui. É o que o teste pega.
+ */
+export function eventDetailPromovido(): EventDetailOut {
+  const promovidas: BoutCardOut[] = UFC_332_BOUTS.map((bout) => ({
+    ...bout,
+    status: "completed",
+    winner_id: 800,
+    method: "submission",
+    round: 3,
+    ending_time_seconds: 166,
+  }));
+  return {
+    id: 801,
+    name: "UFC 332",
+    date: AWAITING_SYNC_EVENT_DATE,
+    location: "Las Vegas, USA",
+    source: "cito",
+    bouts: promovidas,
+    summary: {
+      n_bouts: 1,
+      ko_tko: 0,
+      submissions: 1,
+      decisions: 0,
+      draws: 0,
+      no_contests: 0,
+      dq: 0,
+    },
+    highlights: null,
+  };
+}
+
+/** Caso da DT-1: data passada, card inteiro agendado, nenhuma contagem possível. */
+const UFC_332_DETAIL: EventDetailOut = {
+  id: 801,
+  name: "UFC 332",
+  date: AWAITING_SYNC_EVENT_DATE,
+  location: "Las Vegas, USA",
+  source: "cito",
+  bouts: UFC_332_BOUTS,
+  summary: null,
+  highlights: null,
+};
+
+/**
+ * A segunda luta do card duplo do `UFC 332`: **segue agendada** depois da
+ * promoção parcial, porque a fonte não publicou o desfecho dela. É ela que
+ * mantém o evento em "Próximos" — a partição deriva do `status` da luta
+ * (`apps/events/selectors.py:45`), não da data.
+ */
+const UFC_332_SEGUNDA_LUTA: BoutCardOut = {
+  id: 91,
+  winner_id: null,
+  method: null,
+  round: null,
+  ending_time_seconds: null,
+  weight_class: "Welterweight",
+  source: "cito",
+  status: "scheduled",
+  card_section: null,
+  bout_order: null,
+  fighters: [
+    {
+      fighter_id: 710,
+      name: "Ian Machado Garry",
+      corner: "red",
+      headshot_url: null,
+    },
+    {
+      fighter_id: 810,
+      name: "Michael Morales",
+      corner: "blue",
+      headshot_url: null,
+    },
+  ],
+};
+
+/**
+ * O `UFC 332` com **duas** lutas, antes e depois de uma promoção **parcial**.
+ *
+ * O card duplo não é enfeite: promoção parcial não cabe num card de uma luta só
+ * — o relatório parcial declara 1 luta promovida **e** 1 sem desfecho na fonte,
+ * então o card tem de ter as duas. E é esse estado que torna o **segundo**
+ * clique alcançável: com uma luta ainda agendada o evento segue em "Próximos", o
+ * portão do botão continua aberto e o botão não desmonta.
+ *
+ * @param promovida Se a primeira luta já virou `completed` (depois do sync).
+ */
+export function eventDetailPromocaoParcial(promovida: boolean): EventDetailOut {
+  const base = promovida ? eventDetailPromovido() : UFC_332_DETAIL;
+  return { ...base, bouts: [...base.bouts, UFC_332_SEGUNDA_LUTA] };
+}
+
 /** Detalhe por id do evento; ausente no mapa significa 404. */
 export const EVENT_DETAIL_FIXTURES: Record<number, EventDetailOut> = {
   42: LATEST_EVENT_FIXTURE,
@@ -469,17 +569,7 @@ export const EVENT_DETAIL_FIXTURES: Record<number, EventDetailOut> = {
     summary: null,
     highlights: null,
   },
-  // Caso da DT-1: data passada, card inteiro agendado, nenhuma contagem possível.
-  801: {
-    id: 801,
-    name: "UFC 332",
-    date: AWAITING_SYNC_EVENT_DATE,
-    location: "Las Vegas, USA",
-    source: "cito",
-    bouts: UFC_332_BOUTS,
-    summary: null,
-    highlights: null,
-  },
+  801: UFC_332_DETAIL,
   // Card misto: uma luta realizada e duas agendadas, com as seções reais.
   812: {
     id: 812,

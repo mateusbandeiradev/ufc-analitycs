@@ -1,8 +1,9 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { delay, http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 
+import type { EventSyncReportOut } from "@/api/schema";
 import { MATERIALIZE_ASOF_COMMAND } from "@/components/StaleFeaturesBadge";
 import { EventPage } from "@/features/events/EventPage";
 import { EventsPage } from "@/features/events/EventsPage";
@@ -12,7 +13,18 @@ import {
   STALE_CARD_PREDICTION,
   cardPredictionWithCode,
 } from "@/mocks/eventPrediction";
-import { EVENT_DETAIL_FIXTURES, eventDetailSemCantoAzul } from "@/mocks/events";
+import {
+  EVENT_DETAIL_FIXTURES,
+  eventDetailPromocaoParcial,
+  eventDetailPromovido,
+  eventDetailSemCantoAzul,
+} from "@/mocks/events";
+import {
+  EVENT_SYNC_REPORT_CITO_FIXTURE,
+  EVENT_SYNC_REPORT_FIXTURE,
+  EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE,
+  EVENT_SYNC_REPORT_PARTIAL_RERUN_FIXTURE,
+} from "@/mocks/eventSync";
 import { server } from "@/mocks/server";
 import { contarColunas, gradeDeCantos } from "@/test/gridColumns";
 import { renderWithProviders } from "@/test/renderWithProviders";
@@ -762,5 +774,261 @@ describe("EventPage — estados da previsão do card", () => {
     expect(
       within(luta).queryByRole("group", { name: /probabilidade de vitória/i }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("EventPage — o botão de sincronizar", () => {
+  it("oferece o botão no evento de data passada com o card inteiro agendado", async () => {
+    serveDetail(801);
+
+    renderEventPage(801);
+
+    expect(
+      await screen.findByText(/resultado não ingerido/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /sincronizar/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("não oferece o botão no evento de data FUTURA, ainda que tenha luta agendada", async () => {
+    /*
+      A negativa não é vazia: o `UFC 334` tem duas lutas `scheduled` — a condição
+      que tornaria a afirmação falsa está comprovadamente presente. O que difere
+      é só a data, que ainda não chegou.
+    */
+    serveDetail(812);
+
+    renderEventPage(812);
+
+    await screen.findByRole("region", { name: /main card/i });
+    expect(
+      screen.getByRole("listitem", {
+        name: /charles oliveira vs arman tsarukyan/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/resultado não ingerido/i),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /sincronizar/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("não oferece o botão no evento de data passada sem nenhuma luta agendada", async () => {
+    serveDetail(42);
+
+    renderEventPage(42);
+
+    await screen.findByRole("region", { name: /main card/i });
+    expect(
+      screen.queryByText(/resultado não ingerido/i),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /sincronizar/i }),
+    ).not.toBeInTheDocument();
+  });
+});
+
+/**
+ * Detalhe do `UFC 332` com estado: agendado antes do POST de sincronização,
+ * promovido depois. Espelha a máquina de estado do servidor, e é o que faz o
+ * portão do botão fechar sozinho no sucesso.
+ */
+function servirSincronizacaoDoUfc332(report: EventSyncReportOut): {
+  previsoes: () => number;
+} {
+  let promovido = false;
+  let previsoes = 0;
+  server.use(
+    http.get("*/api/v1/events/:id", () =>
+      HttpResponse.json(
+        promovido ? eventDetailPromovido() : EVENT_DETAIL_FIXTURES[801],
+      ),
+    ),
+    http.get("*/api/v1/predict/event/:id", () => {
+      previsoes += 1;
+      return HttpResponse.json(EVENT_PREDICTION_FIXTURES[801]);
+    }),
+    http.post("*/api/v1/events/:id/sync", () => {
+      promovido = true;
+      return HttpResponse.json(report);
+    }),
+  );
+  return { previsoes: () => previsoes };
+}
+
+/**
+ * Detalhe do `UFC 332` de **card duplo** com estado, mais os dois relatórios de
+ * uma promoção **parcial**: o primeiro clique promove uma luta e deixa a outra
+ * sem desfecho; o segundo, com essa outra ainda agendada, consulta as fontes e
+ * não promove nada (`promoted: 0`).
+ *
+ * A luta que sobra agendada é o que mantém o portão do botão aberto — sem ela a
+ * promoção fecharia o card, o botão desmontaria e o segundo clique nem
+ * existiria.
+ */
+function servirSincronizacaoParcialDoUfc332(): { cliques: () => number } {
+  let promovida = false;
+  let cliques = 0;
+  server.use(
+    http.get("*/api/v1/events/:id", () =>
+      HttpResponse.json(eventDetailPromocaoParcial(promovida)),
+    ),
+    http.get("*/api/v1/predict/event/:id", () =>
+      HttpResponse.json(EVENT_PREDICTION_FIXTURES[801]),
+    ),
+    http.post("*/api/v1/events/:id/sync", () => {
+      cliques += 1;
+      promovida = true;
+      return HttpResponse.json(
+        cliques === 1
+          ? EVENT_SYNC_REPORT_CITO_FIXTURE
+          : EVENT_SYNC_REPORT_PARTIAL_RERUN_FIXTURE,
+      );
+    }),
+  );
+  return { cliques: () => cliques };
+}
+
+/** Clica em "Sincronizar" na página do `UFC 332`. */
+async function sincronizarNaPagina(): Promise<void> {
+  const user = userEvent.setup();
+  renderEventPage(801);
+  await user.click(await screen.findByRole("button", { name: /sincronizar/i }));
+}
+
+describe("EventPage — o relatório, o badge único e a previsão que não refetcha", () => {
+  it("exibe UM aviso de dado defasado com a aritmética da promoção", async () => {
+    /*
+      `getAllByText` com comprimento 1, nunca `findByText`: com dois badges na
+      tela o `findByText` estouraria ou acharia o primeiro conforme a ordem de
+      render, e é justamente o segundo badge que esta asserção existe para pegar.
+
+      A aritmética é derivada, não medida: `FRESH_FEATURES` cobre 2 lutas e o
+      granular tinha 2; promover 1 eleva o granular a 3 e acende a defasagem.
+    */
+    servirSincronizacaoDoUfc332(EVENT_SYNC_REPORT_FIXTURE);
+
+    await sincronizarNaPagina();
+
+    expect(
+      await screen.findByText(/1 luta promovida a realizada/i),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText(/dado defasado/i)).toHaveLength(1);
+    expect(
+      screen.getByText(/cobre 2 lutas, contra 3 no granular/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(MATERIALIZE_ASOF_COMMAND)).toBeInTheDocument();
+  });
+
+  it("não exibe aviso de defasagem quando nada foi promovido", async () => {
+    /*
+      Mesma fixture de freshness do caso positivo (`FRESH_FEATURES`, que a
+      previsão do card entregou e que está comprovadamente na tela, porque o
+      relatório aparece): o que muda é só `promoted`, que vem zero no segundo
+      clique. Nada é fabricado — o COUNT não mudou.
+    */
+    servirSincronizacaoDoUfc332(EVENT_SYNC_REPORT_IDEMPOTENT_FIXTURE);
+
+    await sincronizarNaPagina();
+
+    expect(
+      await screen.findByText(/nenhuma luta foi promovida/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/dado defasado/i)).not.toBeInTheDocument();
+  });
+
+  it("não refetcha a previsão do card durante o fluxo do clique", async () => {
+    /*
+      `queryKeys.eventPrediction(id)` é ["event", id, "prediction"],
+      prefixo-FILHO de ["event", id]: invalidar o detalhe sem `exact: true`
+      alcançaria a previsão e refetcharia um GET que **escreve** em
+      `bout_predictions` com `source="api"`, sobre as lutas que acabaram de
+      virar realizadas.
+
+      A contagem não é vácuo: a página carrega com luta agendada, então a
+      primeira chamada acontece de fato — o que se afirma é que ela SEGUE sendo
+      uma depois do sync.
+    */
+    const espiao = servirSincronizacaoDoUfc332(EVENT_SYNC_REPORT_FIXTURE);
+
+    await sincronizarNaPagina();
+    await screen.findByText(/1 luta promovida a realizada/i);
+
+    expect(espiao.previsoes()).toBe(1);
+    await waitFor(() => {
+      expect(espiao.previsoes()).toBe(1);
+    });
+  });
+
+  it("declara o custo quando a Cito foi acionada", async () => {
+    servirSincronizacaoDoUfc332(EVENT_SYNC_REPORT_CITO_FIXTURE);
+
+    await sincronizarNaPagina();
+
+    const aviso = await screen.findByText(/cito foi acionada/i);
+    expect(aviso).toHaveTextContent(/1 chamada de quota/i);
+  });
+
+  it("marca o canto AZUL como vencedor da luta promovida, lendo o vencedor e não o canto", async () => {
+    servirSincronizacaoDoUfc332(EVENT_SYNC_REPORT_FIXTURE);
+
+    await sincronizarNaPagina();
+
+    const luta = await screen.findByRole("listitem", {
+      name: /belal muhammad vs shavkat rakhmonov/i,
+    });
+    // Shavkat Rakhmonov está no canto azul e é o `winner_id`.
+    expect(
+      await within(luta).findByRole("link", {
+        name: /shavkat rakhmonov, vencedor/i,
+      }),
+    ).toBeInTheDocument();
+    // E o vermelho não: 99,7% dos vencedores do acervo estão no vermelho, então
+    // presumir o canto acertaria quase sempre e erraria exatamente aqui.
+    expect(
+      within(luta).queryByRole("link", { name: /belal muhammad, vencedor/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("mantém o aviso de defasagem no segundo clique da promoção parcial", async () => {
+    /*
+      Cada `promoted` é um delta REAL contra o banco naquela execução, e a linha
+      de base nunca é remedida (a previsão não é invalidada — `exact: true`).
+      Logo, o que a tela sabe da defasagem é a base mais a SOMA dos deltas.
+
+      Guardar só o ÚLTIMO relatório faz o segundo clique (`promoted: 0`)
+      reproduzir a base intacta e apagar o aviso enquanto o cache está
+      genuinamente defasado em uma luta — a falha calando que esta tela existe
+      para não cometer.
+
+      A aritmética fixada no fim é o outro lado do discriminante: 2 contra 3, não
+      2 contra 4. Reaplicar o delta a cada clique fabricaria defasagem.
+    */
+    const espiao = servirSincronizacaoParcialDoUfc332();
+    const user = userEvent.setup();
+    renderEventPage(801);
+
+    await user.click(
+      await screen.findByRole("button", { name: /sincronizar/i }),
+    );
+    expect(
+      await screen.findByText(/1 luta promovida a realizada/i),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText(/dado defasado/i)).toHaveLength(1);
+
+    // O portão segue aberto: uma luta continua agendada, o botão não desmontou e
+    // o segundo clique é alcançável pelo usuário.
+    await user.click(screen.getByRole("button", { name: /sincronizar/i }));
+
+    expect(
+      await screen.findByText(/nenhuma luta foi promovida/i),
+    ).toBeInTheDocument();
+    expect(espiao.cliques()).toBe(2);
+    expect(screen.getAllByText(/dado defasado/i)).toHaveLength(1);
+    expect(
+      screen.getByText(/cobre 2 lutas, contra 3 no granular/i),
+    ).toBeInTheDocument();
   });
 });

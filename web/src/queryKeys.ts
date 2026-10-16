@@ -20,6 +20,11 @@ export const queryKeys = {
   // falha, porque a URL diz que funcionou.
   events: (params: { when: EventWhen; limit: number; offset: number }) =>
     ["events", params] as const,
+  // Raiz das LISTAS de evento: o `events(params)` de cada seção e o
+  // `latestEvent()`. A sincronização invalida as três de uma vez, porque
+  // promover luta muda a partição past/upcoming E qual é o último evento
+  // realizado da Home.
+  eventsRoot: () => ["events"] as const,
   latestEvent: () => ["events", "latest"] as const,
   event: (id: number) => ["event", id] as const,
   // Entrada SEPARADA da do detalhe do evento. `GET /predict/event/{id}` é uma

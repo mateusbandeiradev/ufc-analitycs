@@ -45,6 +45,40 @@ export async function apiGet<T>(
   return (await response.json()) as T;
 }
 
+/**
+ * POST tipado **sem corpo de requisição**: os dois endpoints de escrita do
+ * projeto (`/events/{id}/sync` e `/catalog/discover`) recebem o que precisam no
+ * caminho, e nenhum deles tem payload.
+ *
+ * O corpo do ERRO é descartado de propósito, como no `apiGet`: a interface
+ * decide pelo **status** — o 409 como protocolo, e a regra de repetir ou não
+ * repetir — e um consumidor que não recebe a prosa fica fisicamente incapaz de
+ * parseá-la. Foi por esse motivo que o 422 genérico foi rejeitado na SPEC
+ * anterior: código legível por máquina, nunca texto.
+ */
+export async function apiPost<T>(path: string): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(buildUrl(path), {
+      method: "POST",
+      headers: { Accept: "application/json" },
+    });
+  } catch (cause) {
+    // A requisição que não saiu é um estado próprio, com status 0: a tela
+    // responde por ele com a frase neutra, sem inventar diagnóstico de fonte.
+    throw new ApiError(0, "Não foi possível conectar à API.", { cause });
+  }
+
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      `A API respondeu com o status ${String(response.status)}.`,
+    );
+  }
+
+  return (await response.json()) as T;
+}
+
 function buildUrl(
   path: string,
   params?: Record<string, string | number | undefined>,
