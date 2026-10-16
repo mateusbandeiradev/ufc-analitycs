@@ -78,6 +78,7 @@ import argparse
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from itertools import count
 from pathlib import Path
 
@@ -93,6 +94,7 @@ from ingestion.ufc_official.cache import OfficialEventCache
 from ingestion.ufc_official.client import UfcOfficialClient
 from ingestion.ufc_official.dto import (
     UfcOfficialError,
+    UfcOfficialEvent,
     is_absent_event_payload,
     is_durable_event_payload,
     parse_event,
@@ -137,8 +139,11 @@ class CatalogScan:
     uma varredura fria truncada: se ele ficar muito abaixo do intervalo conhecido da fonte, o
     intervalo tem um buraco maior que ``FRONTIER_MISS_STREAK``.
 
-    ``undatable`` são os eventos **do UFC** que a fonte não sabe datar (``TimeZone`` nulo): não
-    entram no catálogo e são nomeados, nunca datados por palpite.
+    ``utc_dated`` são os eventos **do UFC** que a fonte não sabe datar (``TimeZone`` nulo).
+    Desde 2026-10-16 eles **entram** no catálogo com a data **UTC** de ``StartTime``, e este
+    conjunto os nomeia. Antes eram descartados, e o campo se chamava ``undatable`` -- o nome
+    mudou porque "indatável" passou a ser falso, e campo com nome falso é a própria família de
+    defeito que esta sessão passou consertando.
     """
 
     items: tuple[OfficialCatalogItem, ...]
@@ -147,7 +152,7 @@ class CatalogScan:
     misses: int
     highest_id: int
     discarded_other_promotions: int
-    undatable: tuple[tuple[int, str], ...]
+    utc_dated: tuple[tuple[int, str], ...]
 
 
 @dataclass(frozen=True)
@@ -162,10 +167,12 @@ class DiscoveryReport:
     segundo é ausência na fonte (nenhum candidato). Colapsá-los esconderia qual dos dois
     problemas a cobertura tem.
 
-    ``undatable`` vem da varredura e não é uma quinta categoria dos **nossos** eventos: são
-    eventos do UFC que a **fonte** não sabe datar. Aparece aqui porque, sem ele, o evento
-    persistido correspondente sairia como "não casado" -- diagnóstico errado, já que a fonte
-    tem o evento, só não tem a data dele.
+    ``utc_dated`` vem da varredura e não é uma categoria dos **nossos** eventos: são eventos do
+    UFC que a **fonte** não sabe datar e que entraram no catálogo pela data UTC.
+    ``matched_with_utc_date`` é o lado de cá da mesma história -- quais dos **nossos** eventos
+    casaram com um desses itens. Os dois existem porque respondem perguntas diferentes, e
+    porque degradar em silêncio trocaria um defeito ruidoso (o descarte, que gritava no log)
+    por um calado.
     """
 
     catalog_items: int
@@ -177,10 +184,14 @@ class DiscoveryReport:
     # centenas de eventos -- nomeá-los todos viraria ruído. O de roster é corroboração indireta
     # e chega a um punhado de eventos; cada um precisa ser inspecionável pelo nome.
     matched_by_roster: tuple[tuple[int, str], ...]
+    # Nossos eventos que casaram com um item cuja data veio da UTC (a fonte omitiu o fuso).
+    # Ortogonal ao tier: um evento pode estar aqui **e** em ``matched_by_roster``, porque os dois
+    # descrevem coisas diferentes -- a procedência da data e o critério da corroboração.
+    matched_with_utc_date: tuple[tuple[int, str], ...]
     needs_review: tuple[tuple[int, str], ...]
     unmatched: tuple[tuple[int, str], ...]
     ambiguous: tuple[tuple[int, str], ...]
-    undatable: tuple[tuple[int, str], ...]
+    utc_dated: tuple[tuple[int, str], ...]
 
     @property
     def matched(self) -> int:
@@ -277,7 +288,7 @@ def discover_official_catalog(
     highest_known = max(known, default=0)
 
     items: list[OfficialCatalogItem] = []
-    undatable: list[tuple[int, str]] = []
+    utc_dated: list[tuple[int, str]] = []
     fetched = 0
     cache_hits = 0
     misses = 0
@@ -307,26 +318,27 @@ def discover_official_catalog(
         highest_id = event_id
 
         # Único ponto da varredura que conhece a forma do payload. A ordem das duas guardas é
-        # load-bearing: a promoção é checada ANTES da data local, porque há evento fora do
-        # escopo sem ``TimeZone`` na fonte (id 380) e calcular a data dele levantaria por um
-        # evento que nem nos interessa.
+        # load-bearing: a promoção é checada ANTES da data, porque há evento fora do escopo sem
+        # ``TimeZone`` na fonte (id 380) e não há razão para datar um evento que nem nos
+        # interessa -- nem por degradação.
         event = parse_event(payload, event_id=event_id)
         if event.organization.organization_id != UFC_ORGANIZATION_ID:
             discarded += 1
             continue
-        if event.time_zone is None:
-            undatable.append((event_id, event.name))
-            continue
+        local_date, from_utc = _catalog_date(event)
+        if from_utc:
+            utc_dated.append((event_id, event.name))
         items.append(
             OfficialCatalogItem(
                 event_id=str(event.event_id),
                 name=event.name,
-                local_date=event.local_date,
+                local_date=local_date,
                 fighter_names=frozenset(
                     normalize_name(f"{fighter.name.first_name} {fighter.name.last_name}")
                     for fight in event.fight_card
                     for fighter in fight.fighters
                 ),
+                local_date_from_utc=from_utc,
             )
         )
 
@@ -340,11 +352,13 @@ def discover_official_catalog(
         misses,
         highest_id,
     )
-    for event_id, name in undatable:
+    for event_id, name in utc_dated:
         logger.warning(
-            "Evento %r (eventId %d) do UFC ficou FORA do catálogo: a fonte não traz 'TimeZone' "
-            "para ele, então não há data de calendário confiável -- e assumir a UTC deslocaria "
-            "o evento em um dia. Medido em 1.067 payloads: um caso em 603 eventos do UFC.",
+            "Evento %r (eventId %d) do UFC entrou no catálogo com a data **UTC**: a fonte não "
+            "traz 'TimeZone' para ele. O erro máximo é de um dia, que a janela de candidatura "
+            "do casamento (±1 dia) absorve, e a corroboração por nome ou roster segue "
+            "obrigatória -- nada casa só por data. Medido em 1.347 payloads (2026-10-16): 4 "
+            "eventos do UFC, ids 1069, 1171, 1287 e 1348.",
             name,
             event_id,
         )
@@ -355,8 +369,46 @@ def discover_official_catalog(
         misses=misses,
         highest_id=highest_id,
         discarded_other_promotions=discarded,
-        undatable=tuple(undatable),
+        utc_dated=tuple(utc_dated),
     )
+
+
+def _catalog_date(event: UfcOfficialEvent) -> tuple[date, bool]:
+    """A data do item de catálogo e se ela veio da **UTC**: ``(data, degradada)``.
+
+    Caminho normal: ``event.local_date``, o instante de ``StartTime`` sob o fuso de ``TimeZone``.
+    Quando a fonte **omite** o fuso (4 eventos do UFC em 1.347 payloads, medido em 2026-10-16),
+    degrada para a data UTC em vez de descartar o evento.
+
+    Por que degradar é seguro aqui -- e **só** aqui
+    -----------------------------------------------
+    1. O erro máximo entre a data UTC e a data local do mesmo instante é **exatamente um dia**
+       (fusos de -12:00 a +14:00), e ``matching._EVENT_DATE_TOLERANCE`` é ``±1 dia``. O item
+       degradado nunca cai fora da janela de candidatura **por causa da degradação**.
+    2. Candidatura não é casamento. O tier de nome ou o de roster (``>= 4`` lutadores em comum)
+       tem de corroborar, e candidato único sem corroboração é **recusado** de propósito. É a
+       corroboração que protege, não a tolerância.
+    3. A janela da **RF-03** não é decidida por esta data: ``select_window_events`` a decide
+       sobre ``events.date``, o lado persistido, e é a guarda única dela. Um evento persistido
+       fora da janela nunca chega a ser considerado, então a degradação não pode arrastar nada
+       para dentro dela. Esta era a razão que a política anterior dava para descartar -- e ela
+       não vale neste caminho.
+
+    Por isso a degradação mora **na descoberta** e não em ``UfcOfficialEvent.local_date``, que
+    segue levantando: o DTO é a borda tipada e o seu trabalho é dizer o que a fonte diz, e para
+    estes eventos ela diz "não sei o fuso". Devolver dali uma data que a fonte não publica
+    fabricaria fato na borda e exportaria para todo consumidor futuro uma garantia que só este
+    caminho oferece (a janela e a corroboração).
+
+    O limite, declarado: se a data persistida e a local verdadeira já divergirem um dia -- a
+    divergência residual entre fontes que a tolerância existe para absorver --, a degradação soma
+    o seu e o evento **segue** sem casar. Ela nunca é pior que o descarte, que nunca casa; só
+    pode deixar de recuperar. Medido nos 3 eventos reais: a data UTC coincide com a persistida
+    nos três.
+    """
+    if event.time_zone is None:
+        return event.start_time.date(), True
+    return event.local_date, False
 
 
 def _assign_if_changed(event: Event, item: OfficialCatalogItem) -> None:
@@ -370,8 +422,8 @@ def _log_coverage(report: DiscoveryReport) -> None:
     logger.info(
         "Resumo do mapeamento da fonte oficial: itens de catálogo (UFC)=%d; descartados de "
         "outras promoções=%d; eventos da janela=%d; cobertura %d/%d (%.1f%%); casados por "
-        "nome=%d; casados por roster=%d; em revisão=%d; não casados=%d; ambíguos=%d; "
-        "ids baixados=%d; cache hits=%d",
+        "nome=%d; casados por roster=%d; casados com data UTC=%d; em revisão=%d; "
+        "não casados=%d; ambíguos=%d; ids baixados=%d; cache hits=%d",
         report.catalog_items,
         report.discarded_other_promotions,
         report.total,
@@ -380,6 +432,7 @@ def _log_coverage(report: DiscoveryReport) -> None:
         report.coverage * 100,
         report.matched_by_name,
         len(report.matched_by_roster),
+        len(report.matched_with_utc_date),
         len(report.needs_review),
         len(report.unmatched),
         len(report.ambiguous),
@@ -408,10 +461,20 @@ def _log_coverage(report: DiscoveryReport) -> None:
             name,
             event_id,
         )
-    for event_id, name in report.undatable:
+    for event_id, name in report.matched_with_utc_date:
         logger.warning(
-            "Evento %r (eventId %d) do UFC ficou fora do catálogo por falta de 'TimeZone' na "
-            "fonte: se ele existe na nossa base, aparece acima como NÃO CASADO.",
+            "Evento %r (id %d) casado com um item cuja data veio da **UTC**: a fonte não traz "
+            "'TimeZone' para esse evento. A corroboração foi a de sempre (nome ou roster) e a "
+            "diferença de data é de no máximo um dia, dentro da janela de candidatura -- mas "
+            "vale inspeção, porque a data do item não é a data local publicada.",
+            name,
+            event_id,
+        )
+    for event_id, name in report.utc_dated:
+        logger.warning(
+            "Evento %r (eventId %d) do UFC entrou no catálogo com a data UTC (a fonte não traz "
+            "'TimeZone'). Se ele casou, aparece acima; se não, aparece abaixo como NÃO CASADO "
+            "ou EM REVISÃO -- e aí o problema é outro, não a data.",
             name,
             event_id,
         )
@@ -441,6 +504,7 @@ def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryRepo
 
     matched_by_name = 0
     matched_by_roster: list[tuple[int, str]] = []
+    matched_with_utc_date: list[tuple[int, str]] = []
     needs_review: list[tuple[int, str]] = []
     unmatched: list[tuple[int, str]] = []
     ambiguous: list[tuple[int, str]] = []
@@ -463,6 +527,10 @@ def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryRepo
             matched_by_name += 1
         else:
             matched_by_roster.append((event.id, event.name))
+        # Ortogonal ao tier, e por isso um ``if`` à parte e não um ``elif``: a procedência da
+        # data e o critério da corroboração são fatos diferentes sobre o mesmo casamento.
+        if match.item.local_date_from_utc:
+            matched_with_utc_date.append((event.id, event.name))
 
     report = DiscoveryReport(
         catalog_items=len(catalog),
@@ -471,10 +539,11 @@ def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryRepo
         cache_hits=scan.cache_hits,
         matched_by_name=matched_by_name,
         matched_by_roster=tuple(matched_by_roster),
+        matched_with_utc_date=tuple(matched_with_utc_date),
         needs_review=tuple(needs_review),
         unmatched=tuple(unmatched),
         ambiguous=tuple(ambiguous),
-        undatable=scan.undatable,
+        utc_dated=scan.utc_dated,
     )
     _log_coverage(report)
     return report

@@ -46,6 +46,12 @@ from ingestion.normalize import normalize_event_name
 # ``TimeZone``). Uma janela simétrica de um dia absorve a divergência residual entre as fontes.
 # NÃO é heurística de nome: a data é dado real das duas pontas. Mesma tolerância do casamento da
 # Cito, pelo mesmo motivo.
+#
+# **Um segundo consumidor depende do dia inteiro** (2026-10-16): quando a fonte omite o
+# ``TimeZone``, a descoberta entra com a data **UTC** no lugar da local
+# (``local_date_from_utc=True``). O erro máximo entre as duas é exatamente um dia -- fusos vão de
+# -12:00 a +14:00 --, então é esta janela que o absorve. Encolher a tolerância desligaria aquela
+# recuperação **em silêncio**: o evento voltaria a não casar sem que nada acusasse.
 _EVENT_DATE_TOLERANCE = timedelta(days=1)
 
 # Nomes normalizados em comum exigidos para o roster corroborar um candidato (Sprint 008-08).
@@ -98,6 +104,13 @@ class OfficialCatalogItem:
     # Sai do ``FightCard`` do payload que o cache já guarda em disco: o roster **não custa
     # requisição nenhuma**, nem endpoint novo, nem campo novo do DTO.
     fighter_names: frozenset[str]
+    # ``True`` quando ``local_date`` é a data **UTC** de ``StartTime``, e não a local: a fonte
+    # omitiu o ``TimeZone`` (medido em 2026-10-16: 4 eventos do UFC em 1.347 payloads). O
+    # casamento **não** lê este campo -- a candidatura e as duas corroborações seguem idênticas
+    # --, e é de propósito: o grau de confiança do critério não muda, só a procedência da data.
+    # Quem o lê é o relatório da descoberta, para que o casamento assim apareça nomeado em vez
+    # de se misturar aos demais. Default ``False`` porque a degradação é a exceção.
+    local_date_from_utc: bool = False
 
 
 @dataclass(frozen=True)
