@@ -25,14 +25,14 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from apps.bouts.enums import BoutStatus
+from apps.bouts.enums import BoutMethod, BoutStatus
 from apps.bouts.models import Bout
 from ingestion.cito.cache import EventStatsCache
 from ingestion.cito.client import CitoClient
 from ingestion.cito.dto import CitoBout, CitoEvent
 from ingestion.cito.gap_sync import map_stats_to_event
 from ingestion.cito.gate import enforce_human_gate
-from ingestion.incremental import BoutCore, is_known_method_token, map_bout_core
+from ingestion.incremental import is_known_method_token, map_bout_core
 from ingestion.normalize import normalize_name
 from ingestion.ufc_official.promotion import ScheduledBout, scheduled_bouts_by_name
 
@@ -96,9 +96,11 @@ class CitoOutcomeError(Exception):
 class CitoFallbackReport:
     """O que o fallback fez -- com os diagnósticos separados, como o relatório da oficial.
 
-    ``without_outcome`` é luta casada cujo ``method`` a Cito não publicou; ``unmatched`` é luta
-    agendada que não existe no card da Cito (ou cujo canto chegou sem nome de exibição). Causas
-    diferentes de "não promovi", nunca num balde só.
+    ``without_outcome`` é luta casada cujo desfecho a Cito não publicou **inteiro** -- ``method``
+    ausente, ou ``method`` presente com round/tempo nulo (o "desfecho pela metade"); ``unmatched``
+    é luta agendada que não existe no card da Cito (ou cujo canto chegou sem nome de exibição).
+    Causas diferentes de "não promovi", nunca num balde só -- e as duas formas de ausência de
+    dado moram no mesmo balde de propósito, com o log nomeando qual das duas aconteceu.
 
     ``cito_consulted`` distingue "não havia o que promover" de "a Cito não tinha o desfecho", e é
     dele que o service deriva ``source_used``.
@@ -118,10 +120,17 @@ class _TranslatedCitoBout:
     Espelha ``promotion._TranslatedBout``: existe para que a fase 1 resolva **tudo** (inclusive o
     ``fighters.id`` do vencedor, que é lookup, não escrita) antes de a fase 2 tocar a primeira
     linha. É o que torna "nenhuma promoção parcial" estrutural.
+
+    ``round`` e ``ending_time_seconds`` são **obrigatórios** aqui, embora o ``BoutCore`` da Cito
+    os declare opcionais: é o tipo que torna "nenhum ``completed`` com campo nulo" estrutural em
+    vez de comentário, como o ``OfficialOutcome`` da fonte oficial já fazia. Quem não tem os dois
+    não chega a ser traduzido -- sai em ``without_outcome``.
     """
 
     bout_id: int
-    core: BoutCore
+    method: BoutMethod
+    round: int
+    ending_time_seconds: int
     winner_id: int | None
 
 
@@ -162,13 +171,14 @@ def promote_event_bouts_from_cito(
     # FASE 1 -- casar, recusar e traduzir TUDO. Nenhuma atribuição acontece neste laço.
     traduzidas: list[_TranslatedCitoBout] = []
     sem_desfecho: list[int] = []
+    pela_metade: list[int] = []
     nao_casadas: list[int] = []
     for persistida in agendadas:
         da_fonte = por_chave.get(frozenset(persistida.fighters_by_name))
         if da_fonte is None:
             nao_casadas.append(persistida.bout_id)
             continue
-        # A ordem das três guardas é load-bearing.
+        # A ordem das quatro guardas é load-bearing.
         if da_fonte.method is None:
             # Sem desfecho publicado. JAMAIS ``NO_CONTEST`` por default: ``_map_cito_method``
             # degrada método nulo com um log que ninguém lê, e isso gravaria no rótulo que o
@@ -187,10 +197,22 @@ def promote_event_bouts_from_cito(
         # ``_map_cito_method`` inalcançáveis. De ``core`` usam-se method/round/tempo --
         # ``winner_corner`` NÃO (vem do par de slugs) e ``weight_class`` tampouco (peso tem
         # backfill próprio, que filtra ``source="kaggle"``).
+        core = map_bout_core(da_fonte)
+        round_, tempo = core["round"], core["ending_time_seconds"]
+        if round_ is None or tempo is None:
+            # Desfecho pela metade: a Cito afirmou o método mas não publicou o resto. A fonte
+            # oficial **levanta** nesse caso (``UfcOfficialOutcomeError``); aqui a luta é pulada
+            # com aviso, porque isto é **ausência de dado** -- a mesma família de ``method is
+            # None`` -- e levantar abortaria a transação, descartando as promoções que a
+            # autoridade já fez nela. Medido: 2 de 1.929 lutas com ``method`` no cache local.
+            pela_metade.append(persistida.bout_id)
+            continue
         traduzidas.append(
             _TranslatedCitoBout(
                 bout_id=persistida.bout_id,
-                core=map_bout_core(da_fonte),
+                method=core["method"],
+                round=round_,
+                ending_time_seconds=tempo,
                 winner_id=_persisted_winner_id(persistida, da_fonte, event_id=event_id),
             )
         )
@@ -201,9 +223,9 @@ def promote_event_bouts_from_cito(
         luta = session.get(Bout, traduzida.bout_id)
         if luta is None:  # pragma: no cover - a consulta da fase 1 acabou de devolvê-la
             continue
-        luta.method = traduzida.core["method"]
-        luta.round = traduzida.core["round"]
-        luta.ending_time_seconds = traduzida.core["ending_time_seconds"]
+        luta.method = traduzida.method
+        luta.round = traduzida.round
+        luta.ending_time_seconds = traduzida.ending_time_seconds
         luta.winner_id = traduzida.winner_id
         luta.status = BoutStatus.COMPLETED
         promovidas.append(traduzida.bout_id)
@@ -224,6 +246,15 @@ def promote_event_bouts_from_cito(
             len(sem_desfecho),
             sem_desfecho,
         )
+    if pela_metade:
+        logger.warning(
+            "Evento %d: %d luta(s) com desfecho pela metade na Cito (%s) -- método publicado "
+            "com round ou tempo nulo. Seguem agendadas e contam em without_outcome; promovê-las "
+            "gravaria completed com campo nulo, que é o que a fonte oficial recusa.",
+            event_id,
+            len(pela_metade),
+            pela_metade,
+        )
     logger.info(
         "Evento %d: %d luta(s) promovida(s) a completed com o desfecho da Cito.",
         event_id,
@@ -232,7 +263,7 @@ def promote_event_bouts_from_cito(
 
     return CitoFallbackReport(
         promoted=tuple(promovidas),
-        without_outcome=tuple(sem_desfecho),
+        without_outcome=tuple(sem_desfecho + pela_metade),
         unmatched=tuple(nao_casadas),
         cito_consulted=True,
         quota_calls_spent=desfechos.quota_calls_spent,

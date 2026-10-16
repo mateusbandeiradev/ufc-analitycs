@@ -84,6 +84,7 @@ controle chega como ``"m:ss"`` e é convertido a segundos **na borda**, como tod
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import TypeVar
@@ -91,6 +92,8 @@ from typing import TypeVar
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from apps.bouts.enums import Corner
+
+logger = logging.getLogger(__name__)
 
 # Caminhos dos dois endpoints. Vivem aqui, junto do contrato que descrevem, e são importados
 # pelo cliente -- uma definição só, usada tanto na requisição quanto na mensagem de erro.
@@ -222,11 +225,23 @@ class UfcOfficialResult(BaseModel):
 
 
 class UfcOfficialFight(BaseModel):
-    """Uma luta: o identificador, os dois cantos e o desfecho. Os três estruturais."""
+    """Uma luta: o identificador, a posição no card, os dois cantos e o desfecho. Estruturais.
+
+    ``fight_order`` é a posição da luta no card inteiro -- ``1`` é a **principal** --, e não a
+    posição dentro do segmento: medido nos 1.347 payloads do cache, é ``1..N`` contíguo e sem
+    repetição em **800 de 800** eventos do UFC com card, e veio presente, não-nulo e inteiro em
+    **11.860 de 11.860** lutas (todas as promoções, os dois endpoints). Daí ser estrutural.
+
+    Ele **não** é ``bouts.bout_order``, que guarda a fórmula da Cito (``1000 x seção +
+    posição``): são escalas diferentes da mesma ordem, e misturá-las dentro de um evento
+    quebraria a única semântica daquela coluna. Aqui ele serve para inserir o card na ordem
+    certa (ver ``ingestion.ufc_official.card_sync``).
+    """
 
     model_config = _CONFIG
 
     fight_id: int = Field(alias="FightId")
+    fight_order: int = Field(alias="FightOrder")
     fighters: list[UfcOfficialFighter] = Field(alias="Fighters")
     result: UfcOfficialResult = Field(alias="Result")
 
@@ -474,6 +489,14 @@ class UfcOfficialFightGranularEnvelope(BaseModel):
 # antes de qualquer validação (ver ``is_absent_event_payload``).
 _EVENT_ENVELOPE_KEY = "LiveEventDetail"
 
+# Vocabulário COMPLETO de ``Status`` do evento, medido nos 1.347 payloads de
+# ``.cache/ufc_official/`` em 2026-10-15: ``Final`` 1.212, ``Over`` 103, ``Upcoming`` 18,
+# ``Canceled`` 14. Os três primeiros duráveis são **terminais** -- o evento acabou (``Final``,
+# ``Over``) ou nunca vai acontecer (``Canceled``, 14 de 14 com card vazio). Ver
+# ``is_durable_event_payload``, que é quem consome os dois conjuntos.
+_DURABLE_EVENT_STATUSES = frozenset({"Final", "Over", "Canceled"})
+_PROVISIONAL_EVENT_STATUSES = frozenset({"Upcoming"})
+
 
 def is_absent_event_payload(payload: object) -> bool:
     """``{"LiveEventDetail": {}}`` é como esta fonte diz "este ``eventId`` não existe".
@@ -491,6 +514,59 @@ def is_absent_event_payload(payload: object) -> bool:
         return False
     detail = payload.get(_EVENT_ENVELOPE_KEY)
     return isinstance(detail, dict) and not detail
+
+
+def is_durable_event_payload(payload: object) -> bool:
+    """O payload é **registro definitivo** do evento, logo pode ir para o disco e ser servido?
+
+    Existe porque o ``OfficialEventCache`` é agnóstico à forma de propósito -- ele guarda o JSON
+    cru e não passa por DTO nenhum --, e a durabilidade é uma pergunta sobre a **forma**. O
+    predicado mora aqui, ao lado de ``is_absent_event_payload``, e é **injetado** no cache por
+    quem o constrói. Pôr ``payload["LiveEventDetail"]["Status"]`` dentro de ``cache.py`` daria ao
+    cache conhecimento de forma, que é exatamente o que fez o ``EventStatsCache`` da Cito
+    esconder um campo por meses.
+
+    Durável é estado **terminal**: ``Final``, ``Over`` e ``Canceled``. Medido nos 1.347 payloads
+    de ``.cache/ufc_official/`` em 2026-10-15 -- ``Final`` 1.212, ``Over`` 103, ``Upcoming`` 18,
+    ``Canceled`` 14, e nenhum outro rótulo.
+
+    ``Upcoming`` **não** é durável, e é esse o conserto: o card ainda enche e o resultado ainda
+    não saiu. Cruzando estado com completude do card (toda luta com ``Method``), ``Upcoming``
+    completo aparece **zero** vezes, e os 18 ``Upcoming`` do cache são exatamente os eventos que
+    o botão de sincronização existe para sincronizar. Gravar o provisório congela o retrato, do
+    mesmo modo que gravar a ausência congelaria o buraco.
+
+    ``Canceled`` é durável **por medição**: os 14 têm card **vazio**, e evento cancelado nunca
+    ganha luta nem resultado. Re-sondá-lo para sempre não acrescentaria dado e alargaria os
+    buracos de id que a fronteira da descoberta precisa atravessar.
+
+    A completude do card **não** é o critério: 27 eventos ``Final`` têm luta sem ``Method``
+    (luta cancelada dentro de card realizado), e gatear por ela os poria em re-busca eterna. A
+    luta sem desfecho já tem destino visível -- ``translate_outcome`` devolve ``None``, a luta
+    fica ``scheduled`` e entra em ``without_outcome``.
+
+    Rótulo fora do vocabulário medido devolve ``False`` com **aviso**, nunca levanta: o predicado
+    roda dentro de uma varredura de mais de mil ids, e abortar nela por um rótulo novo pararia a
+    descoberta inteira. Quando não se pode decidir, o lado seguro é "não congele isto em disco".
+    """
+    if not isinstance(payload, dict):
+        return False
+    detail = payload.get(_EVENT_ENVELOPE_KEY)
+    if not isinstance(detail, dict):
+        return False
+    status = detail.get("Status")
+    if status in _DURABLE_EVENT_STATUSES:
+        return True
+    if status not in _PROVISIONAL_EVENT_STATUSES:
+        logger.warning(
+            "Evento %r da fonte oficial veio com Status %r, fora do vocabulário medido "
+            "(duráveis %s; provisório 'Upcoming'). Tratado como NÃO durável: não vai para o "
+            "cache e será re-sondado. Acrescente o rótulo ao mapa se ele for terminal.",
+            detail.get("EventId"),
+            status,
+            sorted(_DURABLE_EVENT_STATUSES),
+        )
+    return False
 
 
 def parse_event(payload: object, *, event_id: int) -> UfcOfficialEvent:

@@ -35,6 +35,7 @@ from ingestion.cito.outcome_fallback import (
     promote_event_bouts_from_cito,
 )
 from ingestion.ufc_official.cache import OfficialEventCache
+from ingestion.ufc_official.card_sync import insert_missing_bouts
 from ingestion.ufc_official.client import UfcOfficialClient
 from ingestion.ufc_official.discovery import (
     discover_official_catalog,
@@ -84,6 +85,25 @@ class MissingOfficialEventIdError(Exception):
     """
 
 
+class _UmaConsultaSo:
+    """Memoiza o carregador da autoridade: dois passos, **uma** consulta.
+
+    Completar o card e promover precisam do **mesmo** payload, e consultar duas vezes dobraria
+    o custo de um clique -- e, pior, abriria a porta para os dois passos verem cards diferentes
+    se a fonte publicar algo no meio. O carregador segue ``Callable`` para ``promote_event_bouts``
+    manter o seu gate lazy inalterado (ele é testado isoladamente por ele).
+    """
+
+    def __init__(self, carregar: Callable[[], UfcOfficialEvent]) -> None:
+        self._carregar = carregar
+        self._payload: UfcOfficialEvent | None = None
+
+    def __call__(self) -> UfcOfficialEvent:
+        if self._payload is None:
+            self._payload = self._carregar()
+        return self._payload
+
+
 @dataclass(frozen=True)
 class EventSyncReport:
     """O que o clique fez -- e o que custou.
@@ -104,9 +124,24 @@ def sync_event_outcomes(
 ) -> EventSyncReport:
     """Promove as lutas agendadas do evento e devolve o relatório; **commita**.
 
-    Ordem load-bearing: o gate do identificador (RF-02) vem **antes** de qualquer closure de
-    carregador ser montada, e o gate de estado (RF-04) vive dentro de ``promote_event_bouts`` --
-    evento sem luta ``scheduled`` não consulta fonte nenhuma e sai com ``source_used="none"``.
+    Ordem load-bearing: o gate do identificador (RF-02) vem **antes** de qualquer carregador ser
+    resolvido -- é isso que mantém "zero chamadas a qualquer fonte" (CA-07) uma propriedade do
+    código.
+
+    Completar o card vem antes de promover (correção da SPEC 012)
+    -------------------------------------------------------------
+    A promoção **só promove linhas que existem; nunca insere**, e o acervo dos eventos recentes
+    estava parcial -- o humano relatou o sintoma usando a feature: "o botão só traz o card
+    principal". ``insert_missing_bouts`` roda primeiro, escreve as lutas que faltam como
+    ``scheduled``, e a promoção as resolve no **mesmo** clique, sobre o **mesmo** payload.
+
+    Isso **ajusta o RF-04**, e o ajuste é deliberado: a autoridade passa a ser consultada em todo
+    clique, porque a pergunta "o card persistido está completo?" só se responde comparando com o
+    card dela -- e não dá para gatear a inserção em "existe luta agendada", já que o evento 806
+    tem **zero** agendadas e sete lutas faltando. O que o RF-04 protege de fato continua intacto:
+    o segundo clique não escreve nada e **não gasta quota**, porque a Cito segue gateada por
+    estado dentro de ``promote_event_bouts_from_cito`` e a oficial é gratuita, sem autenticação e
+    servida do cache em disco quando o payload é durável.
 
     O ``commit`` é explícito porque ``mma_analytics.db.get_session`` nunca commita (a API v1
     nasceu somente-leitura). Sem ele, o endpoint responderia 200 com a sessão do request
@@ -120,7 +155,9 @@ def sync_event_outcomes(
         )
     ufc_event_id = int(event.ufc_event_id)
 
-    oficial = promote_event_bouts(session, event.id, lambda: sources.load_official(ufc_event_id))
+    carregador = _UmaConsultaSo(lambda: sources.load_official(ufc_event_id))
+    insert_missing_bouts(session, event.id, carregador())
+    oficial = promote_event_bouts(session, event.id, carregador)
     # As lutas que a autoridade não resolveu são exatamente as que a substituta tentaria. É
     # delas que a degradação (DP-07) presta contas quando a Cito falha.
     remanescentes = oficial.without_outcome + oficial.unmatched
@@ -211,7 +248,12 @@ def _promote_from_cito(
 
 
 def _source_used(*, official_consulted: bool, cito_consulted: bool) -> SourceUsed:
-    """A fonte de **MENOR** precedência consultada (DP-04).
+    """A fonte de **MENOR** precedência que forneceu dado gravado (DP-04).
+
+    "Forneceu dado", não "foi lida": desde a correção da SPEC 012 a autoridade é lida em **todo**
+    clique, para comparar o card persistido com o dela, e reportar ``"ufc_official"`` por causa
+    dessa leitura sugeriria trabalho onde não houve. O custo não fica escondido por isso --
+    ``quota_calls_spent`` declara o gasto ao lado, e a leitura da autoridade é gratuita.
 
     O ``Literal`` da SPEC tem um valor só e as duas fontes podem escrever no mesmo evento;
     ``"cito"`` passa a significar "este evento precisou de dado de menor precedência" -- o fato

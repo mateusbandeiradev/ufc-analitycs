@@ -165,6 +165,10 @@ def _client_da_captura() -> UfcOfficialClient:
     ``fight_live_12204.json``. Ele passou a ser obrigatório na SPEC 012 (objeto estrutural,
     medido presente em 75 de 75 lutas das capturas), e repeti-lo aqui com o valor real mantém
     o card coerente com o contrato em vez de enfraquecer o contrato para acomodar o card.
+
+    O ``FightOrder`` segue a mesma regra: valor **1** é o da própria captura (a Imavov x Borralho
+    é a luta principal). Ele passou a ser estrutural na correção da SPEC 012, medido presente,
+    não-nulo e inteiro em 11.860 de 11.860 lutas dos 1.347 payloads do cache.
     """
     card = {
         "LiveEventDetail": {
@@ -177,6 +181,7 @@ def _client_da_captura() -> UfcOfficialClient:
             "FightCard": [
                 {
                     "FightId": _FIGHT_ID,
+                    "FightOrder": 1,
                     "Fighters": [],
                     "Result": {
                         "Method": "Decision - Unanimous",

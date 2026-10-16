@@ -30,8 +30,13 @@ de ordem cronológica. Logo, a descoberta incremental **não pode** assumir "bus
    criação do registro**, então um evento recém-anunciado recebe id acima do máximo conhecido. A
    fronteira é ancorada no **maior id já visto**, nunca na data do último evento ingerido -- que
    é exatamente a inferência que a não-ordenação proíbe.
-5. **Ausência não é cacheada.** Um id que hoje não existe pode existir amanhã; gravar a ausência
-   congelaria o buraco. Re-sondar buracos é irrelevante em custo (fonte gratuita, sem quota).
+5. **Ausência não é cacheada, e o provisório tampouco.** Um id que hoje não existe pode existir
+   amanhã; gravar a ausência congelaria o buraco. Pela mesma tese, evento ``Upcoming`` não vai
+   para o disco: gravá-lo congelaria o **retrato** de um card que ainda enche (ver
+   ``cache.OfficialEventCache`` e ``dto.is_durable_event_payload``). Re-sondar buracos e
+   provisórios é irrelevante em custo (fonte gratuita, sem quota). A fronteira continua ancorada
+   em ``known_ids`` -- que mede **exploração do espaço de ids**, não frescor de conteúdo, e por
+   isso não aplica o predicado de durabilidade.
 6. **A premissa da fronteira é falsificável e o alarme é o relatório.** Se a alocação de id
    deixar de ser monotônica na criação, a contagem de eventos da janela sem ``ufc_event_id``
    sobe entre execuções. A revarredura completa não precisa de flag: basta apagar o diretório de
@@ -86,7 +91,12 @@ from ingestion.normalize import normalize_name
 from ingestion.ufc_official import OFFICIAL_WINDOW_START
 from ingestion.ufc_official.cache import OfficialEventCache
 from ingestion.ufc_official.client import UfcOfficialClient
-from ingestion.ufc_official.dto import UfcOfficialError, is_absent_event_payload, parse_event
+from ingestion.ufc_official.dto import (
+    UfcOfficialError,
+    is_absent_event_payload,
+    is_durable_event_payload,
+    parse_event,
+)
 from ingestion.ufc_official.matching import (
     AmbiguousOfficialEventMatchError,
     OfficialCatalogItem,
@@ -280,7 +290,9 @@ def discover_official_catalog(
             break
 
         payload, cache_hit = cache.get_or_fetch(
-            event_id, lambda id_alvo: _fetch_payload(client, id_alvo)
+            event_id,
+            lambda id_alvo: _fetch_payload(client, id_alvo),
+            is_durable=is_durable_event_payload,
         )
         if payload is None:
             misses += 1

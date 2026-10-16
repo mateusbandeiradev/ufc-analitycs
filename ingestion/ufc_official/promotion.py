@@ -55,6 +55,7 @@ from ingestion.ufc_official.dto import (
     UfcOfficialFight,
     UfcOfficialFighter,
     is_absent_event_payload,
+    is_durable_event_payload,
     parse_event,
 )
 from ingestion.ufc_official.outcome import (
@@ -84,7 +85,11 @@ def load_official_event(
     congelaria o id para sempre (ele passaria a ser "conhecido" e nunca mais seria re-sondado).
     Com um id só, ausência não é buraco a pular: é resposta, e tem de ser ruidosa.
     """
-    payload, _ = cache.get_or_fetch(ufc_event_id, lambda alvo: _payload_presente(client, alvo))
+    payload, _ = cache.get_or_fetch(
+        ufc_event_id,
+        lambda alvo: _payload_presente(client, alvo),
+        is_durable=is_durable_event_payload,
+    )
     if payload is None:
         raise UfcOfficialError(
             f"A fonte oficial não tem o evento {ufc_event_id} (envelope vazio): o identificador "

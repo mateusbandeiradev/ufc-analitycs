@@ -45,6 +45,8 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
+from enum import StrEnum
+from typing import Final
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import DeclarativeBase, Session
@@ -55,6 +57,7 @@ from apps.bouts.models import Bout, BoutFighter
 from apps.features.models import FighterAsOfFeatures
 from apps.fighters.models import Fighter
 from apps.predictions.models import BoutPrediction
+from ingestion.entity_resolution import is_display_alias
 from ingestion.normalize import normalize_name
 from mma_analytics.db import SessionLocal
 
@@ -194,6 +197,60 @@ def apply_renormalization(session: Session, plan: RenormalizationPlan) -> int:
 # --------------------------------------------------------------------------- #
 
 
+class MergeReason(StrEnum):
+    """Por que se acredita que as duas linhas são a mesma pessoa -- e, com isso, qual grafia fica.
+
+    As duas coisas são **uma** decisão, não dois parâmetros, porque andam juntas:
+
+    - ``RENORMALIZED_KEY`` (M9, RF-09): a prova é a **chave normalizada em comum**, e a
+      duplicata traz o nome *melhor* -- ela é a linha que a fonte gravou com a letra atômica
+      ('Jan Błachowicz'), e o sobrevivente é o ASCII do Kaggle. Adota-se a grafia da duplicata.
+    - ``DISPLAY_ALIAS`` (M10, SPEC 012): as chaves **divergem** e a prova é
+      ``entity_resolution.is_display_alias`` -- apelido ou nome do meio infixado, ou apóstrofo
+      curvo. Aqui a duplicata traz o nome *pior* ('Michael Venom Page' tem o apelido dentro do
+      nome de exibição), então fica a grafia do **sobrevivente**.
+
+    Um parâmetro só, e não um ``bool`` de guarda mais outro de grafia: a combinação "aceita
+    chave divergente e adota o nome da duplicata" não descreve caso nenhum, e poder expressá-la
+    seria convite a usá-la.
+    """
+
+    RENORMALIZED_KEY = "renormalized_key"
+    DISPLAY_ALIAS = "display_alias"
+
+
+# Colunas que a mesclagem copia da duplicata para o sobrevivente **quando este as tem nulas**.
+# A linha que fica deve ser a união do que se sabe da pessoa: as duas descrevem uma só, e
+# descartar o lado conhecido seria perder dado por acidente de qual id sobreviveu.
+#
+# A que mais importa é ``ufc_fighter_id``: é a chave **preferencial** de
+# ``entity_resolution.match_fighter_id``, e perdê-la reabriria o defeito -- o próximo card
+# oficial que publicasse 'Jose Daniel Medina' não casaria com 'jose medina' por nome e criaria a
+# duplicata outra vez. Antropometria e imagem têm dono (``ufc_official.anthropometry``,
+# ``cito.images``) e são refazíveis; a chave externa, depois que a linha sai, não é.
+#
+# ``name``/``name_normalized`` ficam fora (são decisão da ``MergeReason``), o cartel fica fora
+# (é snapshot + delta) e ``source`` fica fora por convenção -- é a origem da LINHA, e a linha
+# que fica é a do sobrevivente.
+_MERGEABLE_COLUMNS: Final = (
+    "nickname",
+    "date_of_birth",
+    "height_cm",
+    "reach_cm",
+    "stance",
+    "weight_kg",
+    "ufc_fighter_id",
+    "ufc_mma_id",
+    "headshot_url",
+    "body_image_url",
+)
+
+# Colunas cuja divergência entre as duas linhas **não** é conflito de atributo: é prova de que
+# são pessoas diferentes. DOB é o desempate que o CLAUDE.md prescreve para a entity resolution,
+# e os dois ids externos identificam o atleta na fonte oficial.
+_IDENTITY_COLUMNS: Final = ("date_of_birth", "ufc_fighter_id", "ufc_mma_id")
+
+
 @dataclass(frozen=True)
 class MergeReport:
     """O que a mesclagem fez (ou faria, em modo medição), contagem por contagem.
@@ -211,6 +268,7 @@ class MergeReport:
     asof_cache_deleted: int
     adopted_name: str | None
     record_delta: tuple[int, int, int]
+    filled_columns: tuple[str, ...] = ()
 
     @property
     def is_noop(self) -> bool:
@@ -278,7 +336,71 @@ def _bouts_com_os_dois(session: Session, duplicate_id: int, target_id: int) -> l
     return sorted(bout_id for bout_id, ids in por_luta.items() if len(ids) == 2)
 
 
-def merge_fighters(session: Session, *, duplicate_id: int, target_id: int) -> MergeReport:
+def _refuse_contradictory_identity(duplicate: Fighter, target: Fighter) -> None:
+    """Levanta ``FighterMergeError`` se alguma coluna de identidade divergir nas duas linhas.
+
+    Conhecida nos dois lados e **diferente** significa duas pessoas, e aí mesclar é o pior
+    estrago possível -- some um lutador real e o histórico dele vai para o cartel de outro.
+    Nula de um lado não contradiz nada (é o caso de 3 dos 4 pares medidos, e é justamente por
+    isso que o desempate por DOB do ``CLAUDE.md`` nunca pôde rodar neles).
+    """
+    for column in _IDENTITY_COLUMNS:
+        da_duplicata, do_alvo = getattr(duplicate, column), getattr(target, column)
+        if da_duplicata is not None and do_alvo is not None and da_duplicata != do_alvo:
+            raise FighterMergeError(
+                f"A coluna de identidade {column!r} diverge entre as duas linhas "
+                f"({do_alvo!s} no sobrevivente {target.id}, {da_duplicata!s} na duplicata "
+                f"{duplicate.id}): são DUAS pessoas, não duas linhas de uma. "
+                "Nada foi escrito."
+            )
+
+
+def _refuse_unproven_equivalence(duplicate: Fighter, target: Fighter, reason: MergeReason) -> None:
+    """Levanta ``FighterMergeError`` quando a razão alegada não prova que os nomes são o mesmo.
+
+    A razão escolhe **a prova**, nunca dispensa prova: ``DISPLAY_ALIAS`` não é passe livre para
+    mesclar duas pessoas quaisquer, é o predicado medido de ``is_display_alias``.
+    """
+    if reason is MergeReason.RENORMALIZED_KEY:
+        if normalize_name(duplicate.name) != normalize_name(target.name):
+            raise FighterMergeError(
+                f"As chaves normalizadas de {duplicate.name!r} (id {duplicate.id}) e "
+                f"{target.name!r} (id {target.id}) divergem "
+                f"({normalize_name(duplicate.name)!r} != {normalize_name(target.name)!r}); "
+                "isto não é resolução de colisão de dedup. Nada foi escrito."
+            )
+        return
+    if not is_display_alias(duplicate.name, target.name):
+        raise FighterMergeError(
+            f"{duplicate.name!r} (id {duplicate.id}) não é alias de exibição de "
+            f"{target.name!r} (id {target.id}): não é o mesmo nome com um token infixado nem "
+            "com apóstrofo curvo. Nada foi escrito."
+        )
+
+
+def _fill_missing_columns(target: Fighter, duplicate: Fighter) -> tuple[str, ...]:
+    """Copia para o sobrevivente as colunas que **ele** tem nulas; devolve quais foram.
+
+    Nunca sobrescreve valor presente: atributo divergente (o ``reach_cm`` 188 contra 189 do caso
+    real) não é conflito de identidade -- essa checagem já passou --, e a linha que fica é a
+    autoridade sobre os atributos dela.
+    """
+    preenchidas: list[str] = []
+    for column in _MERGEABLE_COLUMNS:
+        valor = getattr(duplicate, column)
+        if valor is not None and getattr(target, column) is None:
+            setattr(target, column, valor)
+            preenchidas.append(column)
+    return tuple(preenchidas)
+
+
+def merge_fighters(
+    session: Session,
+    *,
+    duplicate_id: int,
+    target_id: int,
+    reason: MergeReason = MergeReason.RENORMALIZED_KEY,
+) -> MergeReport:
     """Mescla ``duplicate_id`` em ``target_id``; devolve o que foi repontado.
 
     A ordem é: **recusar antes de escrever**, reapontar as referências, adotar a grafia,
@@ -313,13 +435,8 @@ def merge_fighters(session: Session, *, duplicate_id: int, target_id: int) -> Me
         )
         return _NOTHING_TO_DO
 
-    if normalize_name(duplicate.name) != normalize_name(target.name):
-        raise FighterMergeError(
-            f"As chaves normalizadas de {duplicate.name!r} (id {duplicate_id}) e "
-            f"{target.name!r} (id {target_id}) divergem "
-            f"({normalize_name(duplicate.name)!r} != {normalize_name(target.name)!r}); "
-            "isto não é resolução de colisão de dedup. Nada foi escrito."
-        )
+    _refuse_unproven_equivalence(duplicate, target, reason)
+    _refuse_contradictory_identity(duplicate, target)
     compartilhadas = _bouts_com_os_dois(session, duplicate_id, target_id)
     if compartilhadas:
         raise FighterMergeError(
@@ -329,7 +446,7 @@ def merge_fighters(session: Session, *, duplicate_id: int, target_id: int) -> Me
         )
 
     delta = _record_delta(session, duplicate_id)
-    nome_adotado = duplicate.name
+    nome_adotado = duplicate.name if reason is MergeReason.RENORMALIZED_KEY else target.name
 
     # As contagens são medidas ANTES de cada escrita, em vez de lidas do ``rowcount``: é o que
     # permite conferir o relatório da execução aplicada contra o da medição (os dois números
@@ -362,6 +479,7 @@ def merge_fighters(session: Session, *, duplicate_id: int, target_id: int) -> Me
 
     target.name = nome_adotado
     target.name_normalized = normalize_name(nome_adotado)
+    preenchidas = _fill_missing_columns(target, duplicate)
     wins, losses, draws = delta
     target.wins += wins
     target.losses += losses
@@ -379,6 +497,7 @@ def merge_fighters(session: Session, *, duplicate_id: int, target_id: int) -> Me
         asof_cache_deleted=asof,
         adopted_name=nome_adotado,
         record_delta=delta,
+        filled_columns=preenchidas,
     )
 
 

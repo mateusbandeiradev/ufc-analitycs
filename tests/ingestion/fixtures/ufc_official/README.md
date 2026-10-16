@@ -235,6 +235,52 @@ Vocabulário completo de `Method` (medido nos **1.355 payloads** de `.cache/ufc_
 `Decision` 3. Nas mesmas 11.735 lutas, **zero** têm `EndingRound` ou `EndingTime` nulo: os três
 campos sempre vêm juntos. Ver `adr-0008-fonte-oficial-como-autoridade-do-desfecho`.
 
+## `Status` e `FightOrder` -- o que a correção da SPEC 012 passou a usar (2026-10-15)
+
+Dois campos que as capturas sempre trouxeram e que nenhuma slice consumia até a correção do
+cache e da inserção de card. Os números abaixo vêm dos **1.347 payloads de evento** de
+`.cache/ufc_official/` (11.860 lutas), medidos em 2026-10-15.
+
+### `Status` do evento -- o predicado de durabilidade do cache
+
+| Rótulo | Eventos | Durável? |
+|---|---|---|
+| `Final` | 1.212 | sim |
+| `Over` | 103 | sim |
+| `Canceled` | 14 | sim (terminal: **14 de 14** com card vazio) |
+| `Upcoming` | 18 | **não** |
+
+Cruzando estado com completude do card (toda luta com `Method`): `Final` completo 1.185, `Over`
+completo 103, `Final` **incompleto 27**, `Upcoming` completo **0**, `Canceled` completo **0**.
+
+É o que `dto.is_durable_event_payload` consome. A completude do card **não** é o critério -- os
+27 `Final` incompletos são luta cancelada dentro de card realizado, e gatear por eles os poria em
+re-busca eterna. Os 18 `Upcoming` são **exatamente** os eventos que o botão de sincronização
+existe para sincronizar: foi servir esses arquivos (materializados em 2026-09-01, quando os
+eventos ainda não tinham acontecido) como hit incondicional que impediu a autoridade de promover
+qualquer coisa.
+
+`Status` da **luta**: `Final` 11.355, `Over` 390, `Upcoming` 115. Não há rótulo de luta cancelada
+-- por isso `card_sync.CardSkipReason` não tem o membro `CANCELLED` que o vocabulário da Cito tem.
+
+### `FightOrder` -- estrutural, e a ordem do card inteiro
+
+Presente, **não-nulo e inteiro em 11.860 de 11.860 lutas**, nos dois endpoints e em todas as
+promoções -- daí ser campo obrigatório de `UfcOfficialFight`. É `1..N` **contíguo e sem
+repetição** em **800 de 800** eventos do UFC com card, com `1` = luta principal, e ordena o card
+**inteiro**, não a posição dentro do segmento.
+
+Não confundir com `bouts.bout_order`, que guarda a fórmula da **Cito** (`1000 x seção + posição`).
+O equivalente derivado da fonte oficial (`CardSegment` -> índice, posição = ordem de `FightOrder`
+dentro do segmento) coincide com o valor já persistido em apenas **992 de 1.224** lutas (81%) de
+106 eventos -- as duas fontes discordam de fronteira de segmento e de posição. É a medição que
+sustenta a decisão de `card_sync` de **não** escrever `bout_order`/`card_section`.
+
+`CardSegment`: `Main` 4.201, `Prelims1` 3.228, `Prelims2` 893, **nulo 649** (152 eventos com ao
+menos uma luta sem segmento, 4 eventos com todas). O segmento é monotônico em `FightOrder` em 799
+de 800 eventos; a exceção é o id 894 (`The Ultimate Fighter: Heavy Hitters Finale`), e é por isso
+que nada no projeto assume essa monotonicidade.
+
 ## Forma medida (24 eventos, 450 lutadores, sondagem de 2026-09-01)
 
 A sondagem cobriu os ids 1, 25, 60, 120, 200, 300, 400, 500, 600, 700, 750, 800, 850, 900, 950,

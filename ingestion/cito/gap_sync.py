@@ -840,11 +840,38 @@ def _complete_scheduled_bout(
     resultado em silêncio corromperia o rótulo que o modelo treina -- mesma regra que
     ``fill_bout_context`` aplica a ``method``/``winner_id``.
 
+    **Desfecho pela metade não promove.** ``BoutCore`` declara ``round`` e
+    ``ending_time_seconds`` como opcionais, então sem esta guarda a luta virava ``completed`` com
+    campo nulo -- sem erro, sem log e sem teste. É o **mesmo** defeito que a revisão da SPEC 012
+    pegou em ``ingestion.cito.outcome_fallback``, e a mesma solução: a luta é **pulada com
+    aviso**, nunca levantada. Levantar reverteria o SAVEPOINT do evento inteiro e descartaria as
+    lutas que entraram corretas, custo que a ausência de dado não justifica; o que não se admite
+    é calar.
+
+    A guarda por round/tempo cobre as **duas** famílias de ausência, e isso é medido, não
+    assumido: nas 1.983 lutas de ``.cache/cito/``, 1.977 estão completas, 2 têm método com tempo
+    nulo e 4 têm os três nulos -- ``method`` ausente implica round e tempo ausentes em 4 de 4. O
+    caso de ``method`` ausente é o pior dos dois, porque ``_map_cito_method`` o degrada para
+    ``NO_CONTEST`` com um log que ninguém lê, gravando no rótulo que o preditivo treina.
+
     ``source`` da linha **não** muda: ``source`` é a origem da LINHA (quem a criou), não de
     cada campo. A procedência do enriquecimento fica rastreável pelas tabelas que ele popula.
     """
     bout = session.get(Bout, bout_id)
     if bout is None or bout.status is not BoutStatus.SCHEDULED:
+        return False
+
+    if core["round"] is None or core["ending_time_seconds"] is None:
+        logger.warning(
+            "Luta %d NÃO promovida: a Cito publicou o desfecho pela metade (método %s, round "
+            "%r, tempo %r). Segue agendada com os campos nulos, visível para a próxima "
+            "execução -- promovê-la gravaria completed com campo nulo, e método ausente entra "
+            "aqui como NO_CONTEST por default, no rótulo que o preditivo treina.",
+            bout_id,
+            core["method"].value,
+            core["round"],
+            core["ending_time_seconds"],
+        )
         return False
 
     # Canto vencedor -> ``fighter_id`` (ausente em empate/no contest, e ``.get`` já devolve

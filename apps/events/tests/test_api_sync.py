@@ -28,18 +28,20 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from apps.bouts.enums import BoutMethod, BoutStatus
-from apps.bouts.models import Bout
+from apps.bouts.models import Bout, BoutFighter
 from apps.events.api import get_event_sync_sources
 from apps.events.models import Event
 from apps.events.services import EventSyncSources
+from apps.fighters.models import Fighter
 from ingestion.cito.client import CitoError
 from ingestion.cito.dto import CitoStatsEnvelope
 from ingestion.cito.gap_sync import map_stats_to_event
 from ingestion.cito.outcome_fallback import CITO_CALLS_PER_EVENT, CitoEventOutcomes
+from ingestion.normalize import normalize_name
 from ingestion.ufc_official.dto import (
     UfcOfficialContractError,
     UfcOfficialError,
@@ -293,16 +295,33 @@ def test_sync_de_evento_inexistente_responde_404(db_session: Session) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_segundo_sync_nao_promove_nada_e_nao_consulta_fonte(db_session: Session) -> None:
-    """CA-06: o segundo ``POST`` responde 200 com zero promovidas e **não busca** nada.
+def test_segundo_sync_nao_escreve_nada_e_nao_gasta_quota(db_session: Session) -> None:
+    """CA-06 **ajustado** pela correção: o segundo ``POST`` não escreve e não gasta quota.
 
-    Caracterização do comportamento herdado da Sprint 01, agora pelo caminho HTTP. A asserção
-    que morde é ``fonte.consultas == 1`` **no total**: a consulta do primeiro ``POST``, e nenhuma
-    no segundo. Verificado por mutação -- carregamento eager antes do gate de estado leva o
-    contador a 2 e derruba o teste.
+    O que mudou e por quê
+    ---------------------
+    A redação original do RF-04 era "não escreve **nem busca** nada", e o teste a fixava com
+    ``fonte.consultas == 1``. Com a inserção das lutas que faltam, a **autoridade** passa a ser
+    consultada em todo clique: a pergunta "o card persistido está completo?" só se responde
+    comparando com o card dela, e não há como gatear a inserção em "existe luta agendada" --
+    o evento 806 tem **zero** agendadas e sete lutas faltando, e é exatamente o caso que o
+    humano relatou.
 
-    ``source_used`` é ``"none"`` porque nenhuma fonte foi consultada: o relatório distingue "nada
-    a promover" de "a fonte não tinha nada".
+    O que o RF-04 protege de fato continua fixado aqui, e é o que as asserções mordem:
+
+    - **zero escrita** no segundo clique (``_instantaneo`` idêntico);
+    - **zero quota** (``consultas_cito == 0`` e ``quota_calls_spent == 0``) -- a Cito segue
+      gateada por estado, e é dela que o free tier de 500 req/mês depende;
+    - **uma** consulta à autoridade por clique, nunca duas (``consultas_oficial == 2`` em dois
+      cliques): os dois passos compartilham o mesmo payload memoizado. É esta asserção que
+      derruba um carregamento duplicado.
+
+    A consulta à autoridade é gratuita, sem autenticação e servida do cache em disco quando o
+    payload é durável -- e o conserto do cache é o que garante o "quando" (ver
+    ``tests/ingestion/test_ufc_official_cache_durabilidade.py``).
+
+    ``source_used`` segue ``"none"``: ele declara qual fonte **forneceu dado gravado**, não qual
+    foi lida. Nada foi gravado no segundo clique.
     """
     official = _oficial()
     event_id, _ = _semeia_evento_agendado(db_session, official)
@@ -322,7 +341,8 @@ def test_segundo_sync_nao_promove_nada_e_nao_consulta_fonte(db_session: Session)
         "source_used": "none",
         "quota_calls_spent": 0,
     }
-    assert fonte.consultas == 1
+    assert fonte.consultas_oficial == 2  # uma por clique, nunca duas no mesmo
+    assert fonte.consultas_cito == 0
     assert _instantaneo(db_session, event_id) == antes
 
 
@@ -529,3 +549,70 @@ def test_falha_da_cito_degrada_para_200_preservando_o_trabalho_da_autoridade(
         if fight_id == _ULTIMA_FIGHT_ID:
             continue
         assert _luta_persistida(db_session, bout_id).status is BoutStatus.COMPLETED
+
+
+# --------------------------------------------------------------------------- #
+# Correção da SPEC 012 -- o clique também completa o card
+# --------------------------------------------------------------------------- #
+
+
+def test_sync_insere_as_lutas_que_faltavam_e_as_promove_no_mesmo_clique(
+    db_session: Session,
+) -> None:
+    """O conserto do que o humano relatou: "o botão só traz o card principal".
+
+    A promoção **só promove linhas que existem; nunca insere**, e o acervo dos eventos recentes
+    estava parcial (medido em 2026-10-15: evento 806 com 7 linhas e card de 14; UFC 335
+    persistido sem nenhuma luta). Aqui o card persistido tem 3 das 12 lutas, e o clique tem de
+    terminar com as 12 ``completed``.
+
+    Inserir e promover no **mesmo** clique sai de graça do desenho: a inserção escreve a luta
+    agendada e a promoção, logo depois e sobre o **mesmo** payload, grava o desfecho. Nenhum
+    desfecho é fabricado na criação, e a autoridade continua sendo a única a escrever resultado.
+    """
+    official = _oficial()
+    bout_ids = _semeia_card(db_session, official)
+    # Deixa só as 3 primeiras lutas persistidas -- as outras 9 desaparecem do card, como no
+    # estado real dos eventos defasados.
+    for fight in official.fight_card[3:]:
+        bout_id = bout_ids[fight.fight_id]
+        for canto in db_session.scalars(
+            select(BoutFighter).where(BoutFighter.bout_id == bout_id)
+        ).all():
+            db_session.delete(canto)
+        luta_removida = db_session.get(Bout, bout_id)
+        assert luta_removida is not None
+        event_id = luta_removida.event_id
+        db_session.delete(luta_removida)
+    # Os lutadores do acervo ganham a data de nascimento da própria captura: ``_semeia_card``
+    # os cria sem ela, e persistido-sem-data contra candidato-com-data é **ambiguidade** por
+    # política de ``match_fighter_id`` (caso com teste próprio em
+    # ``tests/ingestion/test_ufc_official_card_sync.py``). No acervo real a data está presente em
+    # 2.588 de 2.769 lutadores, então é este o estado que o caminho de inserção encontra.
+    for fight in official.fight_card:
+        for da_fonte in fight.fighters:
+            primeiro, ultimo = da_fonte.name.first_name, da_fonte.name.last_name
+            nome = normalize_name(f"{primeiro} {ultimo}".strip())
+            lutador = db_session.scalars(
+                select(Fighter).where(Fighter.name_normalized == nome)
+            ).one()
+            lutador.date_of_birth = da_fonte.date_of_birth
+    db_session.flush()
+    assert (
+        db_session.scalar(select(func.count()).select_from(Bout).where(Bout.event_id == event_id))
+        == 3
+    )
+    fonte = _FonteEspia(official=official)
+
+    with _client(db_session, fonte) as client:
+        resposta = client.post(f"/api/v1/events/{event_id}/sync")
+
+    assert resposta.status_code == 200
+    assert resposta.json()["promoted"] == _FIGHTS_IN_CARD
+    lutas = db_session.scalars(select(Bout).where(Bout.event_id == event_id)).all()
+    assert len(lutas) == _FIGHTS_IN_CARD
+    assert {luta.status for luta in lutas} == {BoutStatus.COMPLETED}
+    # A autoridade foi consultada **uma** vez, e serviu os dois passos.
+    assert fonte.consultas_oficial == 1
+    assert fonte.consultas_cito == 0
+    assert resposta.json()["quota_calls_spent"] == 0

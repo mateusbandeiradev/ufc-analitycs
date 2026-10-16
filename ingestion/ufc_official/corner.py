@@ -67,6 +67,7 @@ from ingestion.ufc_official.dto import (
     UfcOfficialError,
     UfcOfficialFight,
     is_absent_event_payload,
+    is_durable_event_payload,
     parse_event,
 )
 from mma_analytics.db import SessionLocal
@@ -405,7 +406,9 @@ def run_corner_comparison(
             continue
         ufc_event_id = int(event.ufc_event_id)
         payload, _ = cache.get_or_fetch(
-            ufc_event_id, lambda id_alvo: _fetch_payload(client, id_alvo)
+            ufc_event_id,
+            lambda id_alvo: _fetch_payload(client, id_alvo),
+            is_durable=is_durable_event_payload,
         )
         # A ausência é reconhecida **também** no que veio do cache, e não só no que veio da
         # rede: a fonte responde 200 com envelope vazio para id inexistente, e um diretório de

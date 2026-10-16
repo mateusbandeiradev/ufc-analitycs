@@ -16,12 +16,26 @@ desserializada (reconstruída a partir do DTO validado) e, com isso, escondeu po
 que a API devolvia e o DTO não declarava. Um cache que só sabe devolver o que o DTO de hoje
 entende não serve para descobrir que o DTO de hoje está errado.
 
-Ausência não é cacheada
------------------------
+Ausência não é cacheada -- e o provisório tampouco
+---------------------------------------------------
 Só sucessos vão para o disco. Um id que hoje não existe pode existir amanhã (a fonte responde
 **200 com envelope vazio**, não 404, para id inexistente), e gravar a ausência congelaria o
 buraco para sempre. Re-sondar buracos é irrelevante em custo: a fonte é gratuita, sem
 autenticação e sem gate de quota.
+
+A mesma tese, estendida: **só registro definitivo vai para o disco**. Um evento ``Upcoming`` não
+é registro durável -- o card ainda enche e o resultado ainda não saiu --, então gravá-lo
+congelaria o **retrato** do mesmo modo que gravar a ausência congelaria o buraco. Esta regra
+nasceu de um defeito relatado pelo humano usando a feature: este cache foi construído na SPEC
+008 para backfill histórico, onde imutabilidade vale, e a SPEC 012 o reusou para evento que
+acabou de acontecer, onde não vale. Os arquivos dos eventos-alvo eram de 2026-09-01, de quando
+eles **ainda não tinham acontecido**, e o hit incondicional os servia para sempre: a autoridade
+nunca promovia nada e tudo caía no fallback da Cito, o caminho com quota -- o inverso exato da
+precedência da ADR 0008.
+
+O predicado é **injetado** (``is_durable``), nunca decidido aqui: este cache não conhece a forma
+do payload, e essa ignorância é load-bearing (ver abaixo). Quem conhece a forma é
+``dto.is_durable_event_payload``.
 
 Por que um cache novo e não ``CatalogPageCache``
 -------------------------------------------------
@@ -65,6 +79,16 @@ class OfficialEventCache:
 
         Arquivo com nome fora do padrão é ignorado (o diretório de fixtures também guarda um
         ``README.md`` e capturas do endpoint de luta).
+
+        **Não** aplica o predicado de durabilidade, e isso é decisão ativa: são perguntas
+        diferentes. Durabilidade responde "este conteúdo serve como registro?"; ``known_ids``
+        responde "até onde o espaço de ids já foi explorado?", que é o que ancora a fronteira da
+        varredura. Filtrar aqui misturaria frescor com exploração e **encurtaria** a varredura --
+        medido no cache real em 2026-10-15: maior id conhecido 1349, maior id durável 1347.
+        Mesmo no pior caso (nenhum não-durável em disco), o maior run de ids ausentes em
+        [1, 1349] sobe de 1 para 15, abaixo de ``FRONTIER_MISS_STREAK`` (25), com folga de 10.
+        Essa folga é a premissa falsificável; o alarme é o de sempre -- a contagem de eventos da
+        janela sem ``ufc_event_id`` subindo entre execuções.
         """
         if not self._cache_dir.is_dir():
             return set()
@@ -74,20 +98,47 @@ class OfficialEventCache:
         return {int(match.group("event_id")) for match in encontrados if match is not None}
 
     def get_or_fetch(
-        self, event_id: int, fetch: Callable[[int], object | None]
+        self,
+        event_id: int,
+        fetch: Callable[[int], object | None],
+        *,
+        is_durable: Callable[[object], bool],
     ) -> tuple[object | None, bool]:
         """Devolve ``(payload_cru, cache_hit)``; ``None`` no payload significa **ausente**.
 
-        Hit: lê o JSON do disco sem chamar ``fetch``. Miss: chama ``fetch`` e, **só se ele
-        devolver um payload**, grava-o cru. Ausência (``None``) não é gravada.
+        Hit: lê o JSON do disco sem chamar ``fetch`` -- **desde que** o que está lá seja registro
+        durável. Miss (ou disco não-durável): chama ``fetch`` e, **só se o resultado for
+        durável**, grava-o cru, sobrescrevendo o arquivo velho. Ausência (``None``) não é
+        gravada, e o provisório tampouco.
+
+        ``is_durable`` é **injetado**, não decidido aqui: este cache guarda o JSON cru e não
+        conhece a forma do payload (ver o docstring do módulo), e é
+        ``dto.is_durable_event_payload`` quem conhece. Argumento obrigatório de propósito -- um
+        default permissivo seria exatamente o hit incondicional que serviu retrato velho em
+        silêncio, e tornar o parâmetro obrigatório faz o verificador de tipos provar que nenhum
+        chamador ficou de fora.
+
+        Quando ``fetch`` nada devolve, o que está em disco é servido mesmo não sendo durável
+        (``cache_hit=True``). A durabilidade decide se o disco pode **substituir** uma busca, não
+        se o conteúdo existe: no modo offline (``client=None``) não há busca a substituir, e
+        recusar ali faria o evento desaparecer do catálogo -- trocaria o defeito do dado velho
+        pelo do dado sumido.
         """
         path = self._path(event_id)
-        if path.is_file():
-            return json.loads(path.read_text(encoding="utf-8")), True
+        em_disco = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+        if em_disco is not None and is_durable(em_disco):
+            return em_disco, True
 
         payload = fetch(event_id)
         if payload is None:
-            return None, False
+            return em_disco, em_disco is not None
+        if not is_durable(payload):
+            logger.debug(
+                "Evento %d não foi gravado no cache: o payload não é registro durável "
+                "(o card ainda enche e o resultado ainda não saiu).",
+                event_id,
+            )
+            return payload, False
 
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")

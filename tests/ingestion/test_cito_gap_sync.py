@@ -1704,6 +1704,64 @@ def test_gap_sync_promove_a_luta_agendada_a_completed(db_session: Session, tmp_p
     assert db_session.scalar(select(func.count()).select_from(Bout)) == 13
 
 
+def test_gap_sync_nao_promove_luta_agendada_com_desfecho_pela_metade(
+    db_session: Session, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Terceiro escritor do mesmo ``map_bout_core``, agora com a guarda que faltava.
+
+    ``_complete_scheduled_bout`` gravava ``round``/``ending_time_seconds``/``COMPLETED`` a partir
+    do ``BoutCore``, cujos ``round`` e ``ending_time_seconds`` são **opcionais** -- então uma luta
+    com método publicado e relógio nulo virava ``completed`` com campo nulo, sem erro, sem log e
+    sem teste. É o defeito provadamente idêntico ao que a revisão pegou em
+    ``ingestion.cito.outcome_fallback``, e a fronteira de arquivo não o tornava outro defeito.
+
+    Medido no cache local (1.983 lutas de ``.cache/cito/``): 1.977 completas, **2** com método e
+    ``result_time_seconds`` nulo, e **4** com os três nulos -- ou seja, ``method`` ausente implica
+    round e tempo ausentes em 4 de 4, então a guarda por round/tempo cobre as duas famílias.
+
+    A luta é **pulada com aviso**, não levantada: desfecho incompleto é ausência de dado, e
+    levantar reverteria o SAVEPOINT do evento inteiro, descartando as 12 lutas que entraram
+    corretas. Ela segue ``scheduled``, com os campos nulos, visível para a próxima execução.
+    """
+    bruto = json.loads((_FIXTURES / f"event_stats_{_PAYLOAD_REAL}.json").read_text())
+    principal = bruto["data"]["bouts"][0]
+    assert principal["method"] is not None
+    principal["resultTime"] = None
+    fixtures_mutadas = tmp_path / "fixtures"
+    fixtures_mutadas.mkdir()
+    (fixtures_mutadas / f"event_stats_{_PAYLOAD_REAL}.json").write_text(json.dumps(bruto))
+
+    bout_id = _seed_luta_agendada(
+        db_session, status=BoutStatus.SCHEDULED, source="cito", method=None
+    )
+    cliente = CitoClient(
+        token=settings.cito_api_token,
+        base_url=settings.cito_base_url,
+        fixture_dir=fixtures_mutadas,
+        budget=CallBudget(limit=10),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ingestion.cito.gap_sync"):
+        ingest_gap_event(
+            db_session,
+            _item(_PAYLOAD_REAL),
+            cliente,
+            EventStatsCache(tmp_path / "cache"),
+            today=_HOJE,
+        )
+
+    luta = db_session.get(Bout, bout_id)
+    assert luta is not None
+    assert luta.status is BoutStatus.SCHEDULED
+    assert luta.method is None
+    assert luta.round is None
+    assert luta.ending_time_seconds is None
+    assert luta.winner_id is None
+    assert str(bout_id) in caplog.text
+    # O card inteiro continua persistido: a luta incompleta não contamina as outras.
+    assert db_session.scalar(select(func.count()).select_from(Bout)) == 13
+
+
 def test_gap_sync_nao_sobrescreve_o_desfecho_de_luta_ja_realizada(
     db_session: Session, tmp_path: Path
 ) -> None:

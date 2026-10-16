@@ -352,6 +352,49 @@ def test_metodo_nulo_na_cito_conta_como_sem_desfecho_e_nunca_no_contest(
     assert luta.method is None
 
 
+@pytest.mark.parametrize("campo_ausente", ["resultTime", "resultRound"])
+def test_desfecho_pela_metade_na_cito_conta_como_sem_desfecho_com_aviso(
+    db_session: Session, caplog: pytest.LogCaptureFixture, campo_ausente: str
+) -> None:
+    """Revisão 012, recomendação nº 1: método publicado com round **ou** tempo nulo não promove.
+
+    A simetria que faltava. A fonte oficial recusa o "desfecho pela metade"
+    (``UfcOfficialOutcomeError``), mas o ``BoutCore`` da Cito declara ``round`` e
+    ``ending_time_seconds`` como opcionais -- então este caminho podia gravar ``completed`` com
+    tempo nulo sem erro, sem log e sem teste. Medido no cache local: de 1.929 lutas com
+    ``method`` preenchido, **2** vêm sem ``resultTime`` (duas decisões de round 3 em
+    ``event_stats_ufc-fight-night-august-10-2024.json``).
+
+    Aqui a luta é **pulada com aviso**, não levantada: desfecho incompleto é **ausência de
+    dado**, a mesma família de ``method=None``, e ``without_outcome`` é o estado de primeira
+    classe que existe para isso. Levantar abortaria a transação e descartaria as promoções que a
+    **autoridade** já fez nela -- custo que a ausência de dado não justifica. O que não se
+    admite é calar: o aviso nomeia a luta e o contador a inclui.
+    """
+    bruto = _bruto(_SLUG_CARD_GRANDE)
+    ultima = _bloco(_blocos(_bloco(bruto["data"])["bouts"])[-1])
+    ultima[campo_ausente] = None
+    assert ultima["method"] is not None
+    card_pela_metade = _evento_cito(_SLUG_CARD_GRANDE, bruto)
+    event_id, bout_ids = _semeia_card_cito(db_session, _evento_cito(_SLUG_CARD_GRANDE))
+    alvo = bout_ids[card_pela_metade.bouts[-1].bout_id]
+
+    with caplog.at_level(logging.WARNING, logger="ingestion.cito.outcome_fallback"):
+        relatorio = promote_event_bouts_from_cito(
+            db_session, event_id, _EspiaoCito(card_pela_metade)
+        )
+
+    assert relatorio.without_outcome == (alvo,)
+    # As outras 12 seguem promovidas: a luta incompleta não contamina o card inteiro.
+    assert len(relatorio.promoted) == 12
+    luta = _relida(db_session, alvo)
+    assert luta.status is BoutStatus.SCHEDULED
+    assert luta.method is None
+    assert luta.round is None
+    assert luta.ending_time_seconds is None
+    assert str(alvo) in caplog.text
+
+
 def test_token_de_metodo_desconhecido_levanta_sem_promover_nada(db_session: Session) -> None:
     """CA-08 / CA-02: token fora do mapa levanta, e **nenhuma** luta do card é promovida.
 

@@ -75,8 +75,14 @@ def _luta_agendada_fora_do_card(session: Session, event_id: int) -> int:
 # --------------------------------------------------------------------------- #
 
 
-def test_source_used_e_none_quando_nenhuma_fonte_foi_consultada(db_session: Session) -> None:
-    """Sem luta agendada, nada é consultado -- e ``"none"`` distingue isso de "não tinha nada"."""
+def test_source_used_e_none_quando_nenhuma_fonte_forneceu_dado(db_session: Session) -> None:
+    """Card completo e nada agendado: ``"none"`` distingue isso de "a fonte não tinha nada".
+
+    ``source_used`` declara qual fonte **forneceu dado gravado**, não qual foi lida -- distinção
+    que passou a ser observável com a correção da SPEC 012: a autoridade é lida em todo clique
+    para comparar o card persistido com o dela, e aqui essa leitura não gravou nada. A **quota**
+    é que continua zerada, e é ela que o gate protege.
+    """
     official = _oficial()
     event_id, bout_ids = _semeia_evento_agendado(db_session, official)
     for bout_id in bout_ids.values():
@@ -91,7 +97,8 @@ def test_source_used_e_none_quando_nenhuma_fonte_foi_consultada(db_session: Sess
     assert relatorio.source_used == "none"
     assert relatorio.promoted == 0
     assert relatorio.quota_calls_spent == 0
-    assert fonte.consultas == 0
+    assert fonte.consultas_cito == 0
+    assert fonte.consultas_oficial == 1  # o card é comparado com o da autoridade, de graça
 
 
 def test_source_used_e_ufc_official_quando_a_autoridade_resolve_tudo(

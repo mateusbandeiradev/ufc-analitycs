@@ -19,6 +19,7 @@ from ingestion.entity_resolution import (
     ExistingFighter,
     FighterCandidate,
     FighterRow,
+    is_display_alias,
     match_fighter_id,
     match_fighter_id_by_age,
     resolve_fighters,
@@ -399,3 +400,66 @@ def test_dois_persistidos_com_o_mesmo_id_externo_levantam_ambiguidade() -> None:
 
     with pytest.raises(AmbiguousFighterMatchError):
         match_fighter_id(candidate, existing)
+
+
+# --- is_display_alias: os dois desvios MEDIDOS do nome de exibição -----------------------
+#
+# Medido em 2026-10-16 sobre os 2.778 lutadores persistidos: o dedup por nome normalizado
+# deixou passar cinco pares do mesmo lutador em duas linhas, por dois mecanismos que a chave
+# de ``normalize_name`` não reconcilia:
+#
+# - **token extra infixado** -- a Cito publica o apelido ou o nome do meio no nome de
+#   exibição ('Michael **Venom** Page', 'Jose **Miguel** Delgado', 'Jose **Daniel** Medina',
+#   'Ilimbek Akylbek **Uulu**'). Não é prefixo nem sufixo, então nenhuma regra de sufixo de
+#   linhagem o remove;
+# - **apóstrofo curvo** -- ``normalize_name`` **preserva** o ``'`` reto e **apaga** o ``’``
+#   curvo (ele não é decomponível pelo NFKD), então "Lone'er Kavanagh" e 'Lone’er Kavanagh'
+#   rendem duas chaves ('lone'er kavanagh' e 'loneer kavanagh') para o mesmo nome.
+
+
+def test_apostrofo_curvo_e_reto_denotam_a_mesma_pessoa() -> None:
+    """O caso real: 1429 "Lone'er Kavanagh" (kaggle) e 2797 'Lone’er Kavanagh' (cito)."""
+    assert is_display_alias("Lone'er Kavanagh", "Lone’er Kavanagh")
+    assert is_display_alias("Lone’er Kavanagh", "Lone'er Kavanagh")
+
+
+def test_apelido_infixado_denota_a_mesma_pessoa() -> None:
+    """'Michael Venom Page' é 'Michael Page' com o apelido no meio -- um token a mais."""
+    assert is_display_alias("Michael Page", "Michael Venom Page")
+    assert is_display_alias("Michael Venom Page", "Michael Page")
+
+
+def test_nome_do_meio_infixado_denota_a_mesma_pessoa() -> None:
+    """O token extra nem sempre é apelido: 'Jose Daniel Medina' traz o nome do meio."""
+    assert is_display_alias("Jose Medina", "Jose Daniel Medina")
+    assert is_display_alias("Jose Delgado", "Jose Miguel Delgado")
+
+
+def test_dois_tokens_a_mais_nao_bastam_para_inferir_a_mesma_pessoa() -> None:
+    """A regra é **um** token extra, o desvio medido; mais que isso é inferência solta."""
+    assert not is_display_alias("Jose Medina", "Jose Daniel Carlos Medina")
+
+
+def test_sobrenome_sozinho_nao_casa_com_nome_completo() -> None:
+    """Um token só é subsequência de quase tudo: casaria desconhecidos em silêncio."""
+    assert not is_display_alias("Silva", "Anderson Silva")
+
+
+def test_token_extra_fora_de_ordem_nao_casa() -> None:
+    """A subsequência é ORDENADA: um token infixado não reordena o nome."""
+    assert not is_display_alias("Page Michael", "Michael Venom Page")
+
+
+def test_nomes_sem_relacao_nao_casam() -> None:
+    """A regra não é similaridade: nomes diferentes continuam diferentes."""
+    assert not is_display_alias("Melissa Amaya", "Valesca Machado")
+    assert not is_display_alias("Mehemmedeli Osmanli", "Mahammadali Osmanli")
+
+
+def test_homonimos_de_mesma_chave_casam_e_quem_filtra_e_o_planejador() -> None:
+    """Chave idêntica é trivialmente a mesma pessoa para esta regra, por construção.
+
+    Quem precisa separar colisão de chave (domínio de ``ingestion.renormalize_names``) de
+    desvio de exibição é o planejador da mesclagem, não o predicado.
+    """
+    assert is_display_alias("Bruno Silva", "bruno  silva")
