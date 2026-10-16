@@ -24,6 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from apps.events.models import Event
@@ -206,8 +207,10 @@ def sync_event_outcomes(
     carregador = _UmaConsultaSo(lambda: sources.load_official(ufc_event_id))
     insert_missing_bouts(session, event.id, carregador())
     oficial = promote_event_bouts(session, event.id, carregador)
-    # As lutas que a autoridade não resolveu são exatamente as que a substituta tentaria. É
-    # delas que a degradação (DP-07) presta contas quando a Cito falha.
+    # As lutas que a autoridade não resolveu são exatamente as que a substituta tentaria, onde
+    # os gates dela deixam (sem ``cito_slug``, ou evento que ainda não aconteceu, ela nem é
+    # acionada -- ver ``_promote_from_cito``). É delas que a degradação (DP-07) presta contas
+    # quando a Cito falha.
     remanescentes = oficial.without_outcome + oficial.unmatched
     try:
         reserva = _promote_from_cito(session, event, sources, remanescentes=remanescentes)
@@ -280,7 +283,31 @@ def _promote_from_cito(
     Evento sem ``cito_slug`` não tem fallback, e isso **não** é 409 (DP-09): o 409 é
     exclusivamente sobre ``ufc_event_id``. Aqui a reserva é pulada com aviso, e nenhuma chamada
     é disparada no escuro.
+
+    Dois gates, a mesma tese: não pedir no escuro
+    ---------------------------------------------
+    O segundo é a data. Evento que **ainda não aconteceu** não tem desfecho a buscar em fonte
+    nenhuma, e sem o gate ele era o pior caso do custo: a promoção resolve zero, **todas** as
+    lutas chegam aqui como remanescentes, e cada clique pagaria uma chamada de quota por um dado
+    que não existe. Os seis eventos por vir do acervo têm ``cito_slug``, então nada no dado os
+    protegia -- só a tela, que hoje não oferece o botão para data futura.
+
+    O gate é **estreito de propósito**: ele não recusa a sincronização, só a substituta paga.
+    Sincronizar evento por vir é proveitoso -- a autoridade é lida de graça e
+    ``insert_missing_bouts`` completa o card no mesmo clique --, e é exatamente o que o UFC 335
+    (persistido com zero lutas) precisa. Guardar o endpoint inteiro jogaria isso fora.
     """
+    if not _event_already_happened(session, event):
+        logger.warning(
+            "Evento %d (%r) é de %s e ainda não aconteceu; o fallback para a Cito foi pulado e "
+            "as lutas seguem agendadas. Procurar desfecho de luta que não ocorreu gastaria uma "
+            "chamada de quota por clique por um dado que não existe. O card, esse sim, foi "
+            "comparado com o da fonte oficial e completado -- de graça.",
+            event.id,
+            event.name,
+            event.date,
+        )
+        return _SEM_FALLBACK
     cito_slug = event.cito_slug
     if cito_slug is None:
         logger.warning(
@@ -311,6 +338,34 @@ def _promote_from_cito(
             cito_consulted=True,
             quota_calls_spent=CITO_CALLS_PER_EVENT,
         )
+
+
+def _event_already_happened(session: Session, event: Event) -> bool:
+    """``True`` quando a data do evento já passou -- medida pelo relógio do **Postgres**.
+
+    O relógio é o do banco (``func.current_date()``), nunca ``date.today()`` em Python: dois
+    relógios na mesma comparação é defeito silencioso. O precedente é
+    ``apps.events.selectors._upcoming_predicate``, e o que se reusa dele é o **relógio**, não a
+    regra: aquele predicado deriva do ``status`` da luta, e é verdadeiro justamente quando há
+    luta agendada -- isto é, em toda sincronização. Como gate daqui, desligaria o fallback
+    sempre.
+
+    A fronteira trata o **dia do próprio evento** como "ainda não aconteceu" (``<``, não ``<=``),
+    e é a mesma de ``selectors.get_latest_completed_event`` e a da tela
+    (``web/src/features/events/syncStatus.ts``) -- três lugares com uma régua só, em vez de uma
+    quarta inventada aqui. Nenhuma régua acerta as duas pontas, porque o desfecho publica horas
+    depois de o card começar; a escolha é a conservadora, pela assimetria dos dois erros. Gatear
+    de menos gasta quota num desfecho que não existe, e quota gasta não volta. Gatear de mais
+    atrasa a substituta por algumas horas num evento cujo card a autoridade já promove de graça,
+    e o clique do dia seguinte resolve.
+
+    A comparação acontece **no SQL** para que os dois lados nasçam do mesmo relógio e nenhum
+    instante seja congelado em Python. Linha ausente devolve ``False`` -- "não aconteceu", o lado
+    que não gasta --, embora o router já tenha carregado o evento antes de chegar aqui.
+    """
+    return bool(
+        session.scalar(select(Event.date < func.current_date()).where(Event.id == event.id))
+    )
 
 
 def _source_used(*, official_consulted: bool, cito_consulted: bool) -> SourceUsed:

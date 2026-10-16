@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 
 import pytest
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from apps.bouts.enums import BoutStatus, Corner
@@ -244,3 +245,121 @@ def test_conteudo_recusado_da_cito_commita_o_trabalho_da_autoridade_antes_de_lev
         assert luta is not None
         esperado = BoutStatus.SCHEDULED if fight_id == _ULTIMA_FIGHT_ID else BoutStatus.COMPLETED
         assert luta.status is esperado
+
+
+# --------------------------------------------------------------------------- #
+# A guarda de evento que ainda não aconteceu: só o fallback da Cito é gateado
+# --------------------------------------------------------------------------- #
+
+
+def _com_data_a_partir_do_relogio_do_banco(session: Session, event_id: int, dias: int) -> Event:
+    """Move a data do evento ``dias`` dias a partir do **hoje do Postgres**; devolve o evento.
+
+    A data sai de ``func.current_date()``, o mesmo relógio que a guarda consulta -- nunca de
+    ``date.today()`` em Python, porque dois relógios na mesma comparação é defeito silencioso
+    (o precedente é ``apps.events.selectors._upcoming_predicate``).
+
+    Data literal também não serviria, e por uma razão que é específica desta guarda: a resposta
+    dela **muda com o tempo**. A captura ``event_live_1335`` foi gravada como ``Upcoming`` em
+    2026-09-19 e hoje já é passado -- um teste ancorado na data da fixture viraria o seu próprio
+    oposto sozinho, sem ninguém editar nada.
+    """
+    data = session.scalar(select(func.current_date() + dias))
+    assert data is not None  # ``current_date`` nunca é NULL
+    evento = session.get(Event, event_id)
+    assert evento is not None
+    evento.date = data
+    session.flush()
+    return evento
+
+
+def test_evento_que_ainda_nao_aconteceu_nao_aciona_a_cito(
+    db_session: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A guarda: luta que não ocorreu não tem desfecho para a substituta buscar -- zero quota.
+
+    Diferencial exato de ``test_source_used_e_cito_quando_a_substituta_foi_necessaria``: mesmo
+    card, mesma ausência de desfecho na última luta, mesma Cito preparada. **Só a data muda** --
+    e é por isso que a Cito preparada importa aqui: o vermelho é o contador do carregador
+    acusando a consulta, não um dublê faltante levantando.
+
+    A guarda é estreita de propósito. Sincronizar evento por vir **é útil**: a autoridade é lida
+    de graça e ``insert_missing_bouts`` completa o card no mesmo clique. Quem não tem o que fazer
+    ali é só a substituta paga.
+    """
+    event_id, _ = _semeia_evento_agendado(db_session, _oficial())
+    _com_cito_slug(db_session, event_id, CITO_SLUG)
+    evento = _com_data_a_partir_do_relogio_do_banco(db_session, event_id, 1)
+    fonte = _FonteEspia(
+        official=_card_oficial_sem_desfecho_na_ultima_luta(),
+        cito=_desfechos_da_cito_para_a_ultima_luta(),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="apps.events.services"):
+        relatorio = sync_event_outcomes(db_session, evento, fonte.sources)
+
+    assert fonte.consultas_cito == 0
+    assert relatorio.quota_calls_spent == 0
+    # A substituta não foi **acionada**, e o relatório diz o que diz a definição única de
+    # ``source_used``: a fonte de menor precedência acionada foi a autoridade.
+    assert relatorio.source_used == "ufc_official"
+    assert relatorio.promoted == _FIGHTS_IN_CARD - 1
+    assert relatorio.without_outcome == 1  # a luta segue agendada, e isso é contado
+    assert "ainda não aconteceu" in caplog.text
+    assert str(evento.date) in caplog.text
+
+
+def test_evento_de_hoje_tambem_nao_aciona_a_cito(
+    db_session: Session, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A fronteira escolhida: o **dia do próprio evento** conta como "ainda não aconteceu".
+
+    O desfecho publica horas depois do card começar, então nenhuma régua acerta as duas pontas:
+    aqui a escolha é a conservadora, e a razão é a assimetria dos dois erros. Gatear de menos
+    gasta quota num desfecho que não existe, e quota gasta não volta; gatear de mais atrasa a
+    substituta por algumas horas num evento cujo card a autoridade já promove de graça, e o
+    clique do dia seguinte resolve.
+
+    A régua é a mesma de ``selectors.get_latest_completed_event`` (``date < current_date``) e a
+    mesma que a tela usa em ``web/src/features/events/syncStatus.ts`` -- três lugares com uma
+    fronteira só, em vez de uma quarta inventada aqui.
+    """
+    event_id, _ = _semeia_evento_agendado(db_session, _oficial())
+    _com_cito_slug(db_session, event_id, CITO_SLUG)
+    evento = _com_data_a_partir_do_relogio_do_banco(db_session, event_id, 0)
+    fonte = _FonteEspia(
+        official=_card_oficial_sem_desfecho_na_ultima_luta(),
+        cito=_desfechos_da_cito_para_a_ultima_luta(),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="apps.events.services"):
+        relatorio = sync_event_outcomes(db_session, evento, fonte.sources)
+
+    assert fonte.consultas_cito == 0
+    assert relatorio.quota_calls_spent == 0
+    assert relatorio.source_used == "ufc_official"
+    assert "ainda não aconteceu" in caplog.text
+
+
+def test_evento_de_ontem_aciona_a_cito_normalmente(db_session: Session) -> None:
+    """A guarda não é larga: um dia depois do evento a substituta volta a ser acionada.
+
+    Sem este caso, uma guarda que desligasse o fallback para **sempre** passaria nos dois testes
+    acima -- e o defeito seria "a Cito nunca é consultada", calado do mesmo jeito. A data vem do
+    relógio do banco, não da fixture, para que a asserção seja sobre a guarda e não sobre a
+    idade da captura.
+    """
+    event_id, _ = _semeia_evento_agendado(db_session, _oficial())
+    _com_cito_slug(db_session, event_id, CITO_SLUG)
+    evento = _com_data_a_partir_do_relogio_do_banco(db_session, event_id, -1)
+    fonte = _FonteEspia(
+        official=_card_oficial_sem_desfecho_na_ultima_luta(),
+        cito=_desfechos_da_cito_para_a_ultima_luta(),
+    )
+
+    relatorio = sync_event_outcomes(db_session, evento, fonte.sources)
+
+    assert fonte.consultas_cito == 1
+    assert relatorio.source_used == "cito"
+    assert relatorio.promoted == _FIGHTS_IN_CARD
+    assert relatorio.quota_calls_spent == CITO_CALLS_PER_EVENT

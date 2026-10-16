@@ -55,6 +55,7 @@ from tests.ingestion.test_ufc_official_promotion import (
     _EVENT_ID,
     _FIGHTS_IN_CARD,
     _SOURCE,
+    _UPCOMING_EVENT_ID,
     _dicionario,
     _fighter_id,
     _instantaneo,
@@ -747,3 +748,55 @@ def test_sync_insere_as_lutas_que_faltavam_e_as_promove_no_mesmo_clique(
     assert fonte.consultas_oficial == 1
     assert fonte.consultas_cito == 0
     assert resposta.json()["quota_calls_spent"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# A guarda de evento que ainda não aconteceu, vista pelo endpoint
+# --------------------------------------------------------------------------- #
+
+
+def test_sync_de_evento_por_vir_completa_o_card_sem_gastar_quota(db_session: Session) -> None:
+    """O evento por vir sincroniza de graça: o card é a autoridade, a Cito não é acionada.
+
+    O payload é a captura ``event_live_1335`` (UFC 331, ``Upcoming``) -- 13 lutas, **nenhuma**
+    com desfecho publicado. Sem guarda é o pior caso do vazamento: a promoção resolve zero, as 13
+    caem todas em "a autoridade não tinha", e a substituta paga seria chamada a cada clique para
+    procurar desfecho de luta que não ocorreu. Os seis eventos por vir do acervo têm
+    ``cito_slug``, então nada no dado os protegia.
+
+    A data é movida para o futuro pelo relógio do **banco**: a captura é de 2026-09-19 e já é
+    passado, então ancorar o caso na data dela o faria testar o contrário dele mesmo com o tempo.
+
+    O que a resposta afirma é o desenho, não um consolo: ``promoted`` zero e ``without_outcome``
+    13 porque as lutas seguem agendadas -- e ``quota_calls_spent`` zero porque não havia nada a
+    comprar. O card, esse sim, fica completo.
+    """
+    official = _oficial(_UPCOMING_EVENT_ID)
+    bout_ids = _semeia_card(db_session, official)
+    luta = db_session.get(Bout, next(iter(bout_ids.values())))
+    assert luta is not None
+    evento = db_session.get(Event, luta.event_id)
+    assert evento is not None
+    evento.cito_slug = CITO_SLUG
+    amanha = db_session.scalar(select(func.current_date() + 1))
+    assert amanha is not None
+    evento.date = amanha
+    db_session.flush()
+    # A Cito é preparada de propósito: assim o caso falha pelo **contador** do carregador, a
+    # propriedade sob prova, em vez de por um dublê ausente levantando no lugar dele.
+    fonte = _FonteEspia(official=official, cito=_desfechos_da_cito_para_a_ultima_luta())
+
+    with _client(db_session, fonte) as client:
+        resposta = client.post(f"/api/v1/events/{evento.id}/sync")
+
+    assert resposta.status_code == 200
+    assert resposta.json() == {
+        "promoted": 0,
+        "without_outcome": len(official.fight_card),
+        "source_used": "ufc_official",
+        "quota_calls_spent": 0,
+    }
+    assert fonte.consultas_cito == 0
+    assert fonte.consultas_oficial == 1  # a autoridade é lida de graça, e serve os dois passos
+    for bout_id in bout_ids.values():
+        assert _luta_persistida(db_session, bout_id).status is BoutStatus.SCHEDULED
