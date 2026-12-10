@@ -146,9 +146,13 @@ def list_event_bouts(session: Session, event_id: int) -> list[Bout]:
     é confiável. Os nulos vão para o fim (``nulls_last``): luta sem contexto de card não pode
     encabeçar o card, e o desempate por ``id`` mantém a lista reprodutível.
 
-    **Não filtra ``status``** (M9, RF-07), e isso é decisão ativa: o card de um evento futuro
-    é feito inteiro de lutas agendadas, e quem decide o que exibir é a tela. É o único
-    selector de leitura do M9 que enxerga luta ainda não realizada.
+    **Não filtra realizada x agendada** (M9, RF-07), e isso é decisão ativa: o card de um
+    evento futuro é feito inteiro de lutas agendadas, e quem decide o que exibir é a tela. É o
+    único selector de leitura do M9 que enxerga luta ainda não realizada.
+
+    Filtra **só** ``cancelled`` (troca de adversário, decisão de 2026-12-10): essa luta não está
+    no card, e quem lê daqui -- a tela, ``predict_event_card`` e o walk-forward -- a trataria
+    como luta fantasma. Ela segue no acervo, com as predições registradas para ela.
 
     Carrega os cantos (``bout_fighters``) e a identidade do lutador de cada canto via
     ``selectinload``, para o card expor os participantes sem N+1 -- apenas identidade
@@ -156,7 +160,7 @@ def list_event_bouts(session: Session, event_id: int) -> list[Bout]:
     """
     stmt = (
         select(Bout)
-        .where(Bout.event_id == event_id)
+        .where(Bout.event_id == event_id, Bout.status != BoutStatus.CANCELLED)
         .options(selectinload(Bout.bout_fighters).selectinload(BoutFighter.fighter))
         .order_by(Bout.bout_order.asc().nulls_last(), Bout.id.asc())
     )

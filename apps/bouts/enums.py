@@ -27,10 +27,17 @@ class BoutStatus(StrEnum):
     sem esta coluna, a pipeline de features e o histórico do lutador tratariam uma luta que
     ainda não ocorreu como se fosse passado. ``COMPLETED`` é o default do model -- é ele que
     preserva a semântica de toda escrita que existia antes da coluna.
+
+    ``CANCELLED`` é a luta agendada que **não vai acontecer**: a fonte oficial publicou um
+    dos lutadores dela contra outro adversário no mesmo card (troca de última hora). Ela não é
+    apagada porque pode ter predições registradas, e não é reaproveitada porque a predição
+    seria avaliada contra outra luta. Todo leitor de luta realizada filtra ``COMPLETED``, então
+    ela fica fora de features, histórico e head-to-head sem mudança neles.
     """
 
     COMPLETED = "completed"
     SCHEDULED = "scheduled"
+    CANCELLED = "cancelled"
 
 
 class Corner(StrEnum):

@@ -1615,10 +1615,11 @@
         "type": "string",
         "enum": [
           "completed",
-          "scheduled"
+          "scheduled",
+          "cancelled"
         ],
         "title": "BoutStatus",
-        "description": "A luta j\u00e1 aconteceu, ou est\u00e1 apenas agendada?\n\nExiste porque ``bouts`` passou a comportar luta **sem** resultado (card por vir, M9):\nsem esta coluna, a pipeline de features e o hist\u00f3rico do lutador tratariam uma luta que\nainda n\u00e3o ocorreu como se fosse passado. ``COMPLETED`` \u00e9 o default do model -- \u00e9 ele que\npreserva a sem\u00e2ntica de toda escrita que existia antes da coluna."
+        "description": "A luta j\u00e1 aconteceu, ou est\u00e1 apenas agendada?\n\nExiste porque ``bouts`` passou a comportar luta **sem** resultado (card por vir, M9):\nsem esta coluna, a pipeline de features e o hist\u00f3rico do lutador tratariam uma luta que\nainda n\u00e3o ocorreu como se fosse passado. ``COMPLETED`` \u00e9 o default do model -- \u00e9 ele que\npreserva a sem\u00e2ntica de toda escrita que existia antes da coluna.\n\n``CANCELLED`` \u00e9 a luta agendada que **n\u00e3o vai acontecer**: a fonte oficial publicou um\ndos lutadores dela contra outro advers\u00e1rio no mesmo card (troca de \u00faltima hora). Ela n\u00e3o \u00e9\napagada porque pode ter predi\u00e7\u00f5es registradas, e n\u00e3o \u00e9 reaproveitada porque a predi\u00e7\u00e3o\nseria avaliada contra outra luta. Todo leitor de luta realizada filtra ``COMPLETED``, ent\u00e3o\nela fica fora de features, hist\u00f3rico e head-to-head sem mudan\u00e7a neles."
       },
       "CardBoutPredictionOut": {
         "properties": {

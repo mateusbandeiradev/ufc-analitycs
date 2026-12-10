@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   CalendarClock,
   CalendarDays,
+  CalendarX,
   HelpCircle,
   Swords,
   Trophy,
@@ -30,6 +31,10 @@ import { formatIsoDate, formatMethod } from "@/lib/format";
  * stats nulas renderizaria uma tabela inteira de traços, que é a mesma mentira
  * que o zero. Quem decide o modo é o `status` (RF-31 / D-14), nunca a ausência
  * de `method`.
+ *
+ * A luta **cancelada** (troca de adversário) usa a mesma página do confronto
+ * marcado, com outro aviso: ela também não tem box-score, e no ramo de luta
+ * realizada a falta de vencedor e de método a rotularia "Empate".
  */
 export function BoutDetail() {
   const { id } = useParams();
@@ -59,10 +64,10 @@ export function BoutDetail() {
     );
   }
 
-  if (data.status === "scheduled") {
+  if (data.status !== "completed") {
     return (
       <section className="mx-auto w-full max-w-3xl px-4 py-10">
-        <ScheduledBout bout={data} />
+        <ScheduledBout bout={data} cancelled={data.status === "cancelled"} />
       </section>
     );
   }
@@ -100,7 +105,13 @@ function EventLine({ bout }: { bout: BoutDetailOut }) {
  * aviso, o confronto e o contexto do card que **existir** — nenhum número, e
  * nem o traço, porque ele responde a outra pergunta.
  */
-function ScheduledBout({ bout }: { bout: BoutDetailOut }) {
+function ScheduledBout({
+  bout,
+  cancelled,
+}: {
+  bout: BoutDetailOut;
+  cancelled: boolean;
+}) {
   const ordered = [...bout.fighters].sort((a, b) =>
     a.corner === b.corner ? 0 : a.corner === "red" ? -1 : 1,
   );
@@ -113,17 +124,27 @@ function ScheduledBout({ bout }: { bout: BoutDetailOut }) {
         <EventLine bout={bout} />
 
         <div className="mt-6 flex items-start gap-3 rounded-lg border border-dashed border-border bg-card/50 px-6 py-5">
-          <CalendarClock
-            aria-hidden="true"
-            className="mt-0.5 size-6 shrink-0 text-belt-gold"
-          />
+          {cancelled ? (
+            <CalendarX
+              aria-hidden="true"
+              className="mt-0.5 size-6 shrink-0 text-muted-foreground"
+            />
+          ) : (
+            <CalendarClock
+              aria-hidden="true"
+              className="mt-0.5 size-6 shrink-0 text-belt-gold"
+            />
+          )}
           <div>
             <p className="font-display text-xl font-bold uppercase leading-tight tracking-tight">
-              Esta luta ainda não aconteceu
+              {cancelled
+                ? "Esta luta foi cancelada"
+                : "Esta luta ainda não aconteceu"}
             </p>
             <p className="mt-1 text-sm text-muted-foreground">
-              Quando ela acontecer, o box-score round a round aparece aqui. Até
-              lá, só existe o confronto marcado.
+              {cancelled
+                ? "Um dos lutadores foi trocado antes do evento. O confronto abaixo não aconteceu e não faz parte do card."
+                : "Quando ela acontecer, o box-score round a round aparece aqui. Até lá, só existe o confronto marcado."}
             </p>
           </div>
         </div>
@@ -135,7 +156,7 @@ function ScheduledBout({ bout }: { bout: BoutDetailOut }) {
             id="confronto-marcado"
             className="mb-4 font-display text-xl font-bold uppercase tracking-wide"
           >
-            Confronto marcado
+            {cancelled ? "Confronto cancelado" : "Confronto marcado"}
           </h2>
           <div className="grid grid-cols-[1fr_auto_1fr] items-stretch overflow-hidden rounded-lg border border-border bg-card">
             {ordered.map((fighter, index) => (
@@ -151,7 +172,7 @@ function ScheduledBout({ bout }: { bout: BoutDetailOut }) {
               </Fragment>
             ))}
           </div>
-          {red && blue ? (
+          {red && blue && !cancelled ? (
             <Link
               to={`/confronto?a=${String(red.fighter_id)}&b=${String(blue.fighter_id)}`}
               className="mt-3 inline-flex items-center gap-1 text-xs font-medium uppercase tracking-wide text-muted-foreground transition-colors hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -306,7 +327,9 @@ function Verdict({ result }: { result: ReturnType<typeof resolveResult> }) {
       ? "Empate"
       : result.kind === "scheduled"
         ? "Luta agendada"
-        : "Sem vencedor";
+        : result.kind === "cancelled"
+          ? "Luta cancelada"
+          : "Sem vencedor";
   return (
     <div className="flex items-center gap-3">
       <Swords

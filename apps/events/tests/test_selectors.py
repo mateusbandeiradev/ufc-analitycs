@@ -192,6 +192,22 @@ def test_list_event_bouts_inclui_a_luta_agendada(db_session: Session) -> None:
     assert {bout.status for bout in rows} == {BoutStatus.COMPLETED, BoutStatus.SCHEDULED}
 
 
+def test_list_event_bouts_exclui_a_luta_cancelada(db_session: Session) -> None:
+    """Luta ``cancelled`` (troca de adversário) não é do card: nunca aconteceu nem vai acontecer.
+
+    O card alimenta a tela, a predição de card e o walk-forward; nos três ela seria uma luta
+    fantasma. Ela continua no acervo, com as predições registradas para ela.
+    """
+    event = _add_event(db_session, "UFC Fight Night", date(2026, 10, 17))
+    realizada = _add_bout(db_session, event, status=BoutStatus.COMPLETED)
+    agendada = _add_bout(db_session, event, status=BoutStatus.SCHEDULED)
+    _add_bout(db_session, event, status=BoutStatus.CANCELLED)
+
+    bouts = list_event_bouts(db_session, event.id)
+
+    assert {bout.id for bout in bouts} == {realizada.id, agendada.id}
+
+
 def test_list_event_bouts_ordena_por_bout_order_com_nulos_no_fim(db_session: Session) -> None:
     """Ponto 2 da varredura: a ordem do card é ``bout_order asc nulls_last, id asc``.
 

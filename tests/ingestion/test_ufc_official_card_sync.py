@@ -694,3 +694,141 @@ def test_lutador_do_acervo_sem_data_de_nascimento_pula_a_luta(
     assert [motivo for _id, motivo in relatorio.skipped] == [CardSkipReason.AMBIGUOUS_FIGHTER]
     assert len(relatorio.inserted) == _UPCOMING_FIGHTS - 1
     assert "ufc_fighter_id" in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# Troca de adversário: a luta antiga vira ``cancelled`` (decisão de 2026-12-10)
+# --------------------------------------------------------------------------- #
+
+# ``ufc_fighter_id`` de quem saiu do card: nenhum lutador das capturas o usa.
+_ID_DE_QUEM_SAIU = "999999999"
+
+
+def _semeia_luta_trocada(
+    session: Session,
+    evento: Event,
+    official: UfcOfficialEvent,
+    *,
+    status: BoutStatus = BoutStatus.SCHEDULED,
+    ufc_fighter_id_de_quem_saiu: str | None = _ID_DE_QUEM_SAIU,
+) -> Bout:
+    """Persiste a 1ª luta do card com o canto azul **trocado** por quem saiu do card.
+
+    É a forma do caso real (evento 808): o card persistido tem ``Horth x Cerminara`` e o
+    oficial publica ``Cerminara x Stiller``. Quem fica é o canto vermelho da fonte; quem saiu
+    tem ``ufc_fighter_id`` que **não** aparece no card oficial.
+    """
+    vermelho = official.fight_card[0].fighters[0]
+    fica = _get_or_create_fighter(
+        session, _nome(vermelho.name), date_of_birth=vermelho.date_of_birth
+    )
+    saiu = Fighter(
+        name="Fulana Que Saiu",
+        name_normalized=normalize_name("Fulana Que Saiu"),
+        nickname=None,
+        date_of_birth=date(1990, 1, 1),
+        ufc_fighter_id=ufc_fighter_id_de_quem_saiu,
+        wins=0,
+        losses=0,
+        draws=0,
+        source=_SOURCE_PREEXISTENTE,
+    )
+    session.add(saiu)
+    luta = Bout(event_id=evento.id, status=status, source=_SOURCE_PREEXISTENTE)
+    session.add(luta)
+    session.flush()
+    for fighter_id, corner in ((fica.id, Corner.RED), (saiu.id, Corner.BLUE)):
+        session.add(
+            BoutFighter(
+                bout_id=luta.id, fighter_id=fighter_id, corner=corner, source=_SOURCE_PREEXISTENTE
+            )
+        )
+    session.flush()
+    return luta
+
+
+def test_troca_de_adversario_cancela_a_luta_antiga_e_insere_a_real(db_session: Session) -> None:
+    """O defeito relatado no evento 808: a luta real era recusada como ``needs_review``.
+
+    O lutador que ficou já estava no card persistido, então a guarda de colisão recusava a luta
+    real -- e a promoção, sem linha para promover, deixava a antiga agendada para sempre. Agora
+    a antiga vira ``cancelled`` (sem apagar, sem trocar canto) e a real entra no mesmo passo.
+    """
+    official = _oficial(_FINAL_EVENT_ID)
+    evento = _semeia_evento(db_session, official)
+    antiga = _semeia_luta_trocada(db_session, evento, official)
+
+    relatorio = insert_missing_bouts(db_session, evento.id, official)
+
+    assert relatorio.cancelled == (antiga.id,)
+    assert relatorio.skipped == ()
+    assert len(relatorio.inserted) == _FINAL_FIGHTS
+    db_session.refresh(antiga)
+    assert antiga.status is BoutStatus.CANCELLED
+    # A antiga segue com os dois cantos e o ``source`` de quem a criou.
+    assert antiga.source == _SOURCE_PREEXISTENTE
+    assert len(antiga.bout_fighters) == 2
+    assert _pares_da_fonte(official) <= _pares_persistidos(db_session, evento.id)
+
+
+def test_troca_de_adversario_e_idempotente(db_session: Session) -> None:
+    """O segundo clique não cancela nem insere nada: a luta real já está no card."""
+    official = _oficial(_FINAL_EVENT_ID)
+    evento = _semeia_evento(db_session, official)
+    _semeia_luta_trocada(db_session, evento, official)
+    insert_missing_bouts(db_session, evento.id, official)
+
+    segundo = insert_missing_bouts(db_session, evento.id, official)
+
+    assert segundo.cancelled == ()
+    assert segundo.inserted == ()
+    assert segundo.skipped == ()
+
+
+def test_quem_saiu_sem_identificador_externo_segue_needs_review(db_session: Session) -> None:
+    """Sem ``ufc_fighter_id`` não há prova de que quem saiu está fora do card.
+
+    É o que separa troca de adversário de **grafia divergente**: lá o "outro" lutador da luta
+    persistida é a mesma pessoa da fonte escrita de outro jeito, e cancelar apagaria do card
+    uma luta que aconteceu. Por nome não dá para distinguir os dois casos; por identificador dá.
+    """
+    official = _oficial(_FINAL_EVENT_ID)
+    evento = _semeia_evento(db_session, official)
+    antiga = _semeia_luta_trocada(db_session, evento, official, ufc_fighter_id_de_quem_saiu=None)
+
+    relatorio = insert_missing_bouts(db_session, evento.id, official)
+
+    assert relatorio.cancelled == ()
+    assert (official.fight_card[0].fight_id, CardSkipReason.NEEDS_REVIEW) in relatorio.skipped
+    db_session.refresh(antiga)
+    assert antiga.status is BoutStatus.SCHEDULED
+
+
+def test_quem_saiu_mas_esta_em_outra_luta_do_card_segue_needs_review(db_session: Session) -> None:
+    """Se o identificador de quem "saiu" está no card oficial, não houve saída: nada é cancelado."""
+    official = _oficial(_FINAL_EVENT_ID)
+    evento = _semeia_evento(db_session, official)
+    em_outra_luta = str(official.fight_card[1].fighters[0].fighter_id)
+    antiga = _semeia_luta_trocada(
+        db_session, evento, official, ufc_fighter_id_de_quem_saiu=em_outra_luta
+    )
+
+    relatorio = insert_missing_bouts(db_session, evento.id, official)
+
+    assert relatorio.cancelled == ()
+    db_session.refresh(antiga)
+    assert antiga.status is BoutStatus.SCHEDULED
+
+
+def test_luta_realizada_nunca_e_cancelada(db_session: Session) -> None:
+    """Só luta ``scheduled`` pode ser cancelada: a realizada tem desfecho e é acervo."""
+    official = _oficial(_FINAL_EVENT_ID)
+    evento = _semeia_evento(db_session, official)
+    antiga = _semeia_luta_trocada(db_session, evento, official, status=BoutStatus.COMPLETED)
+
+    relatorio = insert_missing_bouts(db_session, evento.id, official)
+
+    assert relatorio.cancelled == ()
+    assert (official.fight_card[0].fight_id, CardSkipReason.NEEDS_REVIEW) in relatorio.skipped
+    db_session.refresh(antiga)
+    assert antiga.status is BoutStatus.COMPLETED

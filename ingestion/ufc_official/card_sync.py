@@ -57,10 +57,34 @@ Isso responde de uma vez o ``CardSegment: None`` (medido: 649 de 8.971 lutas, 15
 menos uma, 4 eventos com todas): como nada é derivado do segmento, não há ramo a escrever para a
 ausência dele.
 
+Troca de adversário: a luta antiga vira ``cancelled`` (decisão do humano, 2026-12-10)
+-----------------------------------------------------------------------------------
+Caso real, evento 808: o card persistido tinha ``Horth x Cerminara`` e ``Urbina x Leblanc``
+agendadas; o oficial publicou ``Cerminara x Stiller`` e ``Leblanc x Galanti``. Como Cerminara e
+Leblanc já estavam no card persistido, a guarda de colisão recusava a luta real
+(``needs_review``), a promoção não tinha linha para promover, e a sincronização caía na Cito
+por duas lutas que nunca aconteceram.
+
+A colisão passa a distinguir **troca** de **grafia divergente** por identificador, nunca por
+nome. A luta persistida é cancelada só quando, ao mesmo tempo:
+
+1. exatamente **um** canto da luta oficial colide, e ele está em exatamente uma luta persistida;
+2. essa luta está ``scheduled`` (luta realizada tem desfecho e é acervo);
+3. o **outro** lutador dela tem ``ufc_fighter_id`` e esse id **não** está no card oficial.
+
+A condição 3 é a que separa os dois casos: na grafia divergente o "outro" é a mesma pessoa da
+fonte escrita de outro jeito, e os casos medidos não têm identificador nessa linha. Sem
+identificador não há prova de saída, e a luta segue ``needs_review``.
+
+A luta antiga é **mantida** com os dois cantos e o ``source`` de quem a criou: apagar levaria as
+predições registradas para ela, e trocar o canto faria a predição ser avaliada contra outra luta.
+Luta ``cancelled`` não entra no card persistido que este módulo compara.
+
 O que este módulo NÃO faz
 -------------------------
-- **Não remove.** Luta persistida que desapareceu do card oficial é mantida como está, e nem é
-  reportada por este módulo (ele só enxerga o que falta). Remover acervo é decisão do humano.
+- **Não remove.** Luta persistida que desapareceu do card oficial é mantida como está. Fora a
+  troca de adversário acima, ela nem é reportada (o módulo só enxerga o que falta). Remover
+  acervo é decisão do humano.
 - **Não escreve antropometria.** Altura, alcance, peso e base têm dono
   (``ingestion.ufc_official.anthropometry``), que converte a unidade e compara com tolerância.
   O lutador criado aqui carrega só identidade.
@@ -141,6 +165,26 @@ class CardInsertionReport:
     inserted: tuple[int, ...]
     fighters_created: int
     skipped: tuple[tuple[int, CardSkipReason], ...]
+    cancelled: tuple[int, ...] = ()
+    """``bouts.id`` das lutas agendadas que viraram ``cancelled`` por troca de adversário."""
+
+
+@dataclass(frozen=True)
+class _PersistedCorner:
+    """Um canto de uma luta persistida: o bastante para decidir colisão e troca."""
+
+    fighter_id: int
+    name_normalized: str
+    ufc_fighter_id: str | None
+
+
+@dataclass(frozen=True)
+class _PersistedBout:
+    """Uma luta persistida do card (nunca ``cancelled``), com os seus cantos."""
+
+    bout_id: int
+    status: BoutStatus
+    corners: tuple[_PersistedCorner, ...]
 
 
 @dataclass(frozen=True)
@@ -155,6 +199,7 @@ class _PersistedCard:
     name_pairs: frozenset[frozenset[str]]
     fighter_ids: frozenset[int]
     fighter_names: frozenset[str]
+    bouts: tuple[_PersistedBout, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -169,6 +214,8 @@ class _PlannedBout:
 
     fight_id: int
     corners: dict[Corner, UfcOfficialFighter]
+    cancels: int | None = None
+    """A luta agendada que esta substitui (troca de adversário), cancelada antes da inserção."""
 
 
 def insert_missing_bouts(
@@ -203,8 +250,11 @@ def insert_missing_bouts(
     # ``list_event_bouts`` entregar a ordem real do card, sem fabricar escala em ``bout_order``.
     planejadas: list[_PlannedBout] = []
     puladas: list[tuple[int, CardSkipReason]] = []
+    ids_da_fonte = frozenset(
+        str(canto.fighter_id) for fight in official.fight_card for canto in fight.fighters
+    )
     for fight in sorted(official.fight_card, key=lambda alvo: alvo.fight_order):
-        decisao = _decide(fight, persistido, index, event_id=event_id)
+        decisao = _decide(fight, persistido, index, event_id=event_id, ids_da_fonte=ids_da_fonte)
         if isinstance(decisao, CardSkipReason):
             puladas.append((fight.fight_id, decisao))
         elif decisao is not None:
@@ -212,18 +262,23 @@ def insert_missing_bouts(
 
     # FASE 2 -- escrever. Só chega aqui o que a fase 1 liberou.
     inseridas: list[int] = []
+    canceladas: list[int] = []
     for planejada in planejadas:
+        if planejada.cancels is not None:
+            _cancel_bout(session, planejada.cancels)
+            canceladas.append(planejada.cancels)
         cantos = {
             corner: _resolve_or_create_fighter(session, canto, index)
             for corner, canto in planejada.corners.items()
         }
         inseridas.append(_insert_bout(session, event_id, cantos))
 
-    _log_report(event_id, official, inseridas, puladas)
+    _log_report(event_id, official, inseridas, puladas, canceladas)
     return CardInsertionReport(
         inserted=tuple(inseridas),
         fighters_created=len(index) - criados_antes,
         skipped=tuple(puladas),
+        cancelled=tuple(canceladas),
     )
 
 
@@ -243,23 +298,32 @@ def _persisted_card(session: Session, event_id: int) -> _PersistedCard:
     de módulo compartilhado, fora do alcance de uma correção. Fica como débito nomeado.
     """
     rows = session.execute(
-        select(Bout.id, Fighter.id, Fighter.name_normalized)
+        select(Bout.id, Bout.status, Fighter.id, Fighter.name_normalized, Fighter.ufc_fighter_id)
         .join(BoutFighter, BoutFighter.bout_id == Bout.id)
         .join(Fighter, Fighter.id == BoutFighter.fighter_id)
-        .where(Bout.event_id == event_id)
+        .where(Bout.event_id == event_id, Bout.status != BoutStatus.CANCELLED)
+        .order_by(Bout.id, BoutFighter.corner)
     ).all()
 
-    por_luta: dict[int, set[str]] = {}
-    ids: set[int] = set()
-    nomes: set[str] = set()
-    for bout_id, fighter_id, name_normalized in rows:
-        por_luta.setdefault(bout_id, set()).add(name_normalized)
-        ids.add(fighter_id)
-        nomes.add(name_normalized)
+    status_por_luta: dict[int, BoutStatus] = {}
+    cantos_por_luta: dict[int, list[_PersistedCorner]] = {}
+    for bout_id, status, fighter_id, name_normalized, ufc_fighter_id in rows:
+        status_por_luta[bout_id] = status
+        cantos_por_luta.setdefault(bout_id, []).append(
+            _PersistedCorner(fighter_id, name_normalized, ufc_fighter_id)
+        )
+    lutas = tuple(
+        _PersistedBout(bout_id, status_por_luta[bout_id], tuple(cantos))
+        for bout_id, cantos in cantos_por_luta.items()
+    )
+    cantos_todos = [canto for luta in lutas for canto in luta.corners]
     return _PersistedCard(
-        name_pairs=frozenset(frozenset(nomes_da_luta) for nomes_da_luta in por_luta.values()),
-        fighter_ids=frozenset(ids),
-        fighter_names=frozenset(nomes),
+        name_pairs=frozenset(
+            frozenset(canto.name_normalized for canto in luta.corners) for luta in lutas
+        ),
+        fighter_ids=frozenset(canto.fighter_id for canto in cantos_todos),
+        fighter_names=frozenset(canto.name_normalized for canto in cantos_todos),
+        bouts=lutas,
     )
 
 
@@ -269,6 +333,7 @@ def _decide(
     index: list[ExistingFighter],
     *,
     event_id: int,
+    ids_da_fonte: frozenset[str],
 ) -> _PlannedBout | CardSkipReason | None:
     """O plano de inserção desta luta, o motivo da recusa, ou ``None`` (já está no card).
 
@@ -280,7 +345,8 @@ def _decide(
     3. **entity resolution ambígua** -> homônimo que o nome não decide; nunca escolher;
     4. **os dois cantos no mesmo lutador** -> ``uq_bout_fighter`` é ``(bout_id, fighter_id)``,
        então a segunda linha não entraria e a luta nasceria com um canto só, em silêncio;
-    5. **algum canto já está em alguma luta deste card** -> ``NEEDS_REVIEW``, nada é escrito.
+    5. **algum canto já está em alguma luta deste card** -> troca de adversário (a luta antiga é
+       cancelada, ver ``_replaced_bout``) ou, sem prova de troca, ``NEEDS_REVIEW``.
 
     A guarda 5 é a que protege o acervo, e ela **é medida**. O par de nomes não basta como prova
     de ausência: a mesma luta pode estar persistida com grafia divergente, e aí inserir duplica.
@@ -357,6 +423,20 @@ def _decide(
         or _normalized_name(canto) in persistido.fighter_names
     ]
     if colidem:
+        substituida = _replaced_bout(
+            colidem, por_canto, casados, persistido, ids_da_fonte=ids_da_fonte
+        )
+        if substituida is not None:
+            logger.info(
+                "Evento %d, luta %d da fonte oficial: troca de adversário. A luta agendada %d "
+                "tem %s contra quem não está mais no card oficial; ela será cancelada e a luta "
+                "real, inserida.",
+                event_id,
+                fight.fight_id,
+                substituida,
+                ", ".join(repr(_display_name(canto)) for canto in colidem),
+            )
+            return _PlannedBout(fight_id=fight.fight_id, corners=por_canto, cancels=substituida)
         logger.warning(
             "Evento %d, luta %d da fonte oficial NÃO inserida (needs_review): o par de nomes "
             "%s não está no card persistido, mas %s já está. É a mesma luta com grafia "
@@ -369,6 +449,52 @@ def _decide(
         )
         return CardSkipReason.NEEDS_REVIEW
     return _PlannedBout(fight_id=fight.fight_id, corners=por_canto)
+
+
+def _replaced_bout(
+    colidem: list[UfcOfficialFighter],
+    por_canto: dict[Corner, UfcOfficialFighter],
+    casados: dict[Corner, int | None],
+    persistido: _PersistedCard,
+    *,
+    ids_da_fonte: frozenset[str],
+) -> int | None:
+    """A luta agendada que a luta oficial substitui por troca de adversário, ou ``None``.
+
+    As três condições estão no docstring do módulo. Qualquer dúvida devolve ``None`` e a luta
+    segue ``needs_review``: cancelar uma luta que aconteceu é pior que deixar de inserir uma.
+    """
+    if len(colidem) != 1:
+        return None
+    fica = colidem[0]
+    fica_id = next(casados[corner] for corner, canto in por_canto.items() if canto is fica)
+    fica_nome = _normalized_name(fica)
+
+    def _e_quem_fica(canto: _PersistedCorner) -> bool:
+        return canto.fighter_id == fica_id or canto.name_normalized == fica_nome
+
+    lutas = [luta for luta in persistido.bouts if any(map(_e_quem_fica, luta.corners))]
+    if len(lutas) != 1:
+        return None
+    luta = lutas[0]
+    if luta.status is not BoutStatus.SCHEDULED or len(luta.corners) != _CORNERS_PER_BOUT:
+        return None
+    outros = [canto for canto in luta.corners if not _e_quem_fica(canto)]
+    if len(outros) != 1:
+        return None
+    saiu = outros[0].ufc_fighter_id
+    if saiu is None or saiu in ids_da_fonte:
+        return None
+    return luta.bout_id
+
+
+def _cancel_bout(session: Session, bout_id: int) -> None:
+    """Marca a luta agendada como ``cancelled``; cantos, desfecho e ``source`` ficam intactos."""
+    luta = session.get(Bout, bout_id)
+    if luta is None or luta.status is not BoutStatus.SCHEDULED:
+        raise RuntimeError(f"A luta {bout_id} deixou de estar agendada entre decidir e escrever.")
+    luta.status = BoutStatus.CANCELLED
+    session.flush()
 
 
 def _matched_fighter_id(canto: UfcOfficialFighter, index: list[ExistingFighter]) -> int | None:
@@ -498,6 +624,7 @@ def _log_report(
     official: UfcOfficialEvent,
     inseridas: list[int],
     puladas: list[tuple[int, CardSkipReason]],
+    canceladas: list[int],
 ) -> None:
     """Emite o que a inserção fez -- contagem **e** motivo nomeado.
 
@@ -517,6 +644,14 @@ def _log_report(
             official.name,
             len(inseridas),
             len(official.fight_card),
+        )
+    if canceladas:
+        logger.info(
+            "Evento %d: %d luta(s) agendada(s) cancelada(s) por troca de adversário -- %s. "
+            "Seguem no acervo, com cantos e predições, fora do card.",
+            event_id,
+            len(canceladas),
+            ", ".join(str(bout_id) for bout_id in canceladas),
         )
     if puladas:
         logger.warning(

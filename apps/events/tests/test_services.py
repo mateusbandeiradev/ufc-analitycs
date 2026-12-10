@@ -144,6 +144,57 @@ def test_source_used_e_cito_quando_a_substituta_foi_necessaria(db_session: Sessi
     assert relatorio.quota_calls_spent == CITO_CALLS_PER_EVENT
 
 
+def test_troca_de_adversario_e_resolvida_pela_autoridade_sem_acionar_a_cito(
+    db_session: Session,
+) -> None:
+    """O recibo do evento 808: "Nenhuma luta foi promovida: 2 lutas seguem agendadas. A Cito foi
+    acionada".
+
+    A luta persistida tinha um adversário que saiu do card. A inserção recusava a luta real, a
+    autoridade não tinha linha para promover, e a sincronização caía na Cito. Agora a antiga vira
+    ``cancelled``, a real entra e é promovida pela autoridade no mesmo clique, e a Cito nem é
+    acionada.
+    """
+    official = _oficial()
+    event_id, bout_ids = _semeia_evento_agendado(db_session, official)
+    trocada = db_session.get(Bout, bout_ids[_ULTIMA_FIGHT_ID])
+    assert trocada is not None
+    # O canto azul persistido vira quem saiu do card; o azul da fonte chega como estreante,
+    # como Stiller e Galanti no evento 808.
+    azul = next(canto for canto in trocada.bout_fighters if canto.corner is Corner.BLUE)
+    saiu = db_session.get(Fighter, azul.fighter_id)
+    assert saiu is not None
+    saiu.name = "Fulana Que Saiu"
+    saiu.name_normalized = normalize_name(saiu.name)
+    saiu.ufc_fighter_id = "999999999"
+    # Quem fica tem o identificador da fonte, como no acervo depois de ``fighter_ids`` -- sem
+    # ele, o lutador semeado sem data de nascimento cai na guarda de ambiguidade.
+    fica = next(canto for canto in trocada.bout_fighters if canto.corner is Corner.RED)
+    fonte_vermelho = next(
+        canto
+        for fight in official.fight_card
+        if fight.fight_id == _ULTIMA_FIGHT_ID
+        for canto in fight.fighters
+        if canto.corner is Corner.RED
+    )
+    lutador_que_fica = db_session.get(Fighter, fica.fighter_id)
+    assert lutador_que_fica is not None
+    lutador_que_fica.ufc_fighter_id = str(fonte_vermelho.fighter_id)
+    db_session.flush()
+    evento = _com_cito_slug(db_session, event_id, CITO_SLUG)
+    fonte = _FonteEspia(official=official)
+
+    relatorio = sync_event_outcomes(db_session, evento, fonte.sources)
+
+    assert relatorio.source_used == "ufc_official"
+    assert relatorio.promoted == _FIGHTS_IN_CARD
+    assert relatorio.without_outcome == 0
+    assert relatorio.quota_calls_spent == 0
+    assert fonte.consultas_cito == 0
+    db_session.refresh(trocada)
+    assert trocada.status is BoutStatus.CANCELLED
+
+
 # --------------------------------------------------------------------------- #
 # DP-05 / DP-09 -- a soma de ``without_outcome`` e o evento sem ``cito_slug``
 # --------------------------------------------------------------------------- #

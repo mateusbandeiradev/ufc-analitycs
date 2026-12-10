@@ -405,6 +405,40 @@ const AGENDADA_SEM_CONTEXTO: BoutDetailOut = {
   fighters: [scheduledCornerStats(900, "Caio Borralho", "red")],
 };
 
+/*
+  Luta **cancelada** por troca de adversário (caso real: evento 808, bout 9009).
+  O card persistido tinha `Horth x Cerminara`; o oficial publicou `Cerminara x
+  Stiller`. A antiga segue no acervo — com os cantos e as predições — e a rota
+  continua alcançável por link antigo, então ela precisa de tela própria: sem
+  vencedor e sem método, o ramo de luta realizada a rotularia "Empate".
+*/
+const CANCELADA_POR_TROCA: BoutDetailOut = {
+  id: 9009,
+  event: {
+    id: 808,
+    name: "UFC Fight Night: Buckley vs. Malott",
+    date: "2026-10-17",
+    location: "Winnipeg, Canada",
+    source: "cito",
+  },
+  winner_id: null,
+  method: null,
+  round: null,
+  ending_time_seconds: null,
+  weight_class: "Women's Flyweight",
+  status: "cancelled",
+  card_section: null,
+  title_bout: null,
+  scheduled_rounds: null,
+  referee: null,
+  rounds: [],
+  source: "cito",
+  fighters: [
+    scheduledCornerStats(2193, "Jamey-Lyn Horth", "red"),
+    scheduledCornerStats(2194, "Katlyn Cerminara", "blue"),
+  ],
+};
+
 /** Detalhe por id da luta; ausente no mapa significa 404. */
 export const BOUT_DETAIL_FIXTURES: Record<number, BoutDetailOut> = {
   7: PEREIRA_HILL,
@@ -413,4 +447,5 @@ export const BOUT_DETAIL_FIXTURES: Record<number, BoutDetailOut> = {
   90: MUHAMMAD_RAKHMONOV,
   821: OLIVEIRA_TSARUKYAN_AGENDADA,
   823: AGENDADA_SEM_CONTEXTO,
+  9009: CANCELADA_POR_TROCA,
 };

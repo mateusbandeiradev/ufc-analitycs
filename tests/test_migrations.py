@@ -7,6 +7,7 @@ sem resíduo -- nenhuma das tabelas e nenhum dos tipos enum (``stance``,
 
 from __future__ import annotations
 
+import pytest
 from alembic.config import Config
 from sqlalchemy import Engine, inspect, text
 
@@ -494,3 +495,89 @@ def test_downgrade_um_passo_remove_status_e_o_enum(
     assert TIPO_ENUM_STATUS not in _tipos_enum_existentes(migration_engine)
     assert _nulidade(migration_engine, "bouts", "method") is False
     assert "corner" in _tipos_enum_existentes(migration_engine)
+
+
+# ``cancelled`` acrescentado a ``bout_status`` (correção da SPEC 012): luta agendada que a fonte
+# oficial revela trocada de adversário. Revisão fixada por hash pelo mesmo motivo das anteriores.
+REVISAO_STATUS_CANCELLED = "d4b8e2c61f07"
+VALORES_STATUS_ANTES = ["completed", "scheduled"]
+VALORES_STATUS_DEPOIS = ["completed", "scheduled", "cancelled"]
+
+
+def _valores_do_enum(engine: Engine, tipo: str) -> list[str]:
+    """Os rótulos de um enum do Postgres, na ordem de declaração."""
+    with engine.connect() as conn:
+        return list(
+            conn.execute(
+                text(
+                    "SELECT e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid "
+                    "WHERE t.typname = :tipo ORDER BY e.enumsortorder"
+                ),
+                {"tipo": tipo},
+            ).scalars()
+        )
+
+
+def _apaga_lutas_e_eventos(engine: Engine) -> None:
+    """Esvazia o que o teste semeou: o teardown reverte até ``base``, e o downgrade do M9
+    (``method NOT NULL``) recusa luta sem desfecho."""
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM bouts; DELETE FROM events"))
+
+
+def test_upgrade_acrescenta_cancelled_ao_bout_status(
+    alembic_cfg: Config, migration_engine: Engine
+) -> None:
+    """A migration acrescenta ``cancelled`` ao tipo, sem tocar nos dois valores que existiam."""
+    command.upgrade(alembic_cfg, REVISAO_STATUS_CANCELLED)
+    assert _valores_do_enum(migration_engine, TIPO_ENUM_STATUS) == VALORES_STATUS_DEPOIS
+
+
+def test_downgrade_um_passo_remove_cancelled_e_preserva_as_lutas(
+    alembic_cfg: Config, migration_engine: Engine
+) -> None:
+    """O downgrade devolve o tipo aos dois valores **sem** perder luta nenhuma.
+
+    O Postgres não remove valor de enum, então o downgrade recria o tipo. A luta já persistida
+    -- realizada ou agendada -- tem de atravessar a recriação com o mesmo ``status``.
+    """
+    command.upgrade(alembic_cfg, REVISAO_STATUS_CANCELLED)
+    with migration_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO events (name, date, source) VALUES ('E', '2026-01-01', 'teste');"
+                "INSERT INTO bouts (event_id, status, source) "
+                "SELECT id, 'scheduled', 'teste' FROM events"
+            )
+        )
+
+    command.downgrade(alembic_cfg, "-1")
+
+    assert _valores_do_enum(migration_engine, TIPO_ENUM_STATUS) == VALORES_STATUS_ANTES
+    with migration_engine.connect() as conn:
+        assert conn.execute(text("SELECT status::text FROM bouts")).scalars().all() == ["scheduled"]
+    _apaga_lutas_e_eventos(migration_engine)
+
+
+def test_downgrade_recusa_quando_ha_luta_cancelada(
+    alembic_cfg: Config, migration_engine: Engine
+) -> None:
+    """Reverter com luta ``cancelled`` no banco **falha alto** em vez de reescrever o status.
+
+    Converter ``cancelled`` em ``scheduled`` ressuscitaria uma luta que não vai acontecer, e em
+    ``completed`` fabricaria uma luta realizada sem desfecho. Nenhuma das duas é aceitável em
+    silêncio: a decisão é de quem reverte.
+    """
+    command.upgrade(alembic_cfg, REVISAO_STATUS_CANCELLED)
+    with migration_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO events (name, date, source) VALUES ('E', '2026-01-01', 'teste');"
+                "INSERT INTO bouts (event_id, status, source) "
+                "SELECT id, 'cancelled', 'teste' FROM events"
+            )
+        )
+
+    with pytest.raises(Exception, match="cancelled"):
+        command.downgrade(alembic_cfg, "-1")
+    _apaga_lutas_e_eventos(migration_engine)
