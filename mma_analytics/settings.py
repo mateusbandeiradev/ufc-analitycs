@@ -34,6 +34,12 @@ class Settings(BaseSettings):
     # token, sem quota -- por isso não há campo de credencial ao lado.
     ufc_official_base_url: str = "https://d29dxerjsp82wz.cloudfront.net"
 
+    # Sincronização automática do catálogo oficial (decisão do humano, 2026-12-10): roda ao subir
+    # a API e a cada ``auto_sync_interval_hours``. Só a fonte oficial -- zero quota. Desligada
+    # sempre sob ``APP_ENV=test``, independente deste campo.
+    auto_sync_enabled: bool = True
+    auto_sync_interval_hours: float = 6.0
+
     @property
     def effective_db_name(self) -> str:
         """Nome do banco efetivo: ``ufc_bum_test`` em teste, ``db_name`` fora dele."""

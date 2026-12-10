@@ -243,15 +243,17 @@ describe("EventsPage — a varredura de catálogo", () => {
 
     const proximos = section(/próximos/i);
     expect(
-      await within(proximos).findByRole("button", { name: /mapear catálogo/i }),
+      await within(proximos).findByRole("button", {
+        name: /sincronizar catálogo/i,
+      }),
     ).toBeInTheDocument();
     expect(
       within(section(/realizados/i)).queryByRole("button", {
-        name: /mapear catálogo/i,
+        name: /sincronizar catálogo/i,
       }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getAllByRole("button", { name: /mapear catálogo/i }),
+      screen.getAllByRole("button", { name: /sincronizar catálogo/i }),
     ).toHaveLength(1);
   });
 
@@ -284,19 +286,16 @@ describe("EventsPage — a varredura de catálogo", () => {
       await within(proximos).findByText(/catálogo dessincronizado/i),
     ).toBeInTheDocument();
     expect(
-      within(proximos).getByRole("button", { name: /mapear catálogo/i }),
+      within(proximos).getByRole("button", { name: /sincronizar catálogo/i }),
     ).toBeInTheDocument();
   });
 
-  it("a varredura declara o que mudou de estado e NÃO refetcha as listas", async () => {
+  it("a varredura declara o que mudou de estado e refetcha as listas", async () => {
     /*
-      Nenhum GET da SPA expõe o que a varredura escreve: `events.ufc_event_id`
-      não está em `EventOut` nem em `EventDetailOut`. Refetchar as duas seções
-      aqui devolveria o mesmo conteúdo — é o contrário do `sync`, que promove
-      luta e muda a partição past/upcoming.
-
-      A contagem não é vácuo: o recibo na tela prova que a varredura rodou e
-      concluiu entre as duas leituras do contador.
+      Desde 2026-12-10 a varredura é o passo completo da sincronização
+      automática: cria evento, completa card e promove resultado — as duas
+      seções mudam, e ficar com a lista velha esconderia justamente o evento que
+      ela acabou de criar.
     */
     const user = userEvent.setup();
     let listas = 0;
@@ -318,7 +317,7 @@ describe("EventsPage — a varredura de catálogo", () => {
     renderEventsPage();
 
     const botao = await within(section(/próximos/i)).findByRole("button", {
-      name: /mapear catálogo/i,
+      name: /sincronizar catálogo/i,
     });
     await waitFor(() => {
       expect(listas).toBe(2);
@@ -330,7 +329,9 @@ describe("EventsPage — a varredura de catálogo", () => {
     expect(
       await screen.findByText(/3 eventos ganharam o identificador/i),
     ).toHaveTextContent(/8 eventos seguem sem ele/i);
-    expect(listas).toBe(antes);
+    await waitFor(() => {
+      expect(listas).toBeGreaterThan(antes);
+    });
   });
 });
 
@@ -390,7 +391,9 @@ describe("EventsPage — as duas fases da sincronização", () => {
 
     await clicarSincronizar();
 
-    expect(await screen.findByText(/mapeando o catálogo/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/sincronizando o catálogo/i),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/buscando o resultado/i)).not.toBeInTheDocument();
 
     liberarDiscover();
@@ -398,7 +401,9 @@ describe("EventsPage — as duas fases da sincronização", () => {
     expect(
       await screen.findByText(/buscando o resultado/i),
     ).toBeInTheDocument();
-    expect(screen.queryByText(/mapeando o catálogo/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/sincronizando o catálogo/i),
+    ).not.toBeInTheDocument();
 
     liberarSync();
 
@@ -431,7 +436,9 @@ describe("EventsPage — as duas fases da sincronização", () => {
     ).toBeInTheDocument();
     expect(sync).toBe(1);
     expect(discover).toBe(0);
-    expect(screen.queryByText(/mapeando o catálogo/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/sincronizando o catálogo/i),
+    ).not.toBeInTheDocument();
   });
 });
 

@@ -283,11 +283,12 @@ def test_busca_fresca_vence_o_retrato_congelado_e_o_item_nao_vem_marcado(tmp_pat
     item = next(item for item in scan.items if item.event_id == str(_UPCOMING_EVENT_ID))
     assert item.name == "UFC 331: Van vs. Pantoja 2"
     assert item.from_frozen_snapshot is False
-    # E o provisório **não** foi gravado: o disco segue com o retrato velho, a ser rebuscado.
+    # E o disco passa a guardar a **última** leitura (desde 2026-12-10): o provisório nunca vira
+    # hit, mas o fallback offline deixa de servir o retrato velho de 2026-09-01.
     em_disco = json.loads(
         (tmp_path / f"event_live_{_UPCOMING_EVENT_ID}.json").read_text(encoding="utf-8")
     )
-    assert em_disco["LiveEventDetail"]["Name"] == _NOME_GENERICO
+    assert em_disco["LiveEventDetail"]["Name"] == "UFC 331: Van vs. Pantoja 2"
 
 
 # --------------------------------------------------------------------------- #

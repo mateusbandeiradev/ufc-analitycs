@@ -107,9 +107,9 @@ class OfficialEventCache:
         """Devolve ``(payload_cru, cache_hit)``; ``None`` no payload significa **ausente**.
 
         Hit: lê o JSON do disco sem chamar ``fetch`` -- **desde que** o que está lá seja registro
-        durável. Miss (ou disco não-durável): chama ``fetch`` e, **só se o resultado for
-        durável**, grava-o cru, sobrescrevendo o arquivo velho. Ausência (``None``) não é
-        gravada, e o provisório tampouco.
+        durável. Miss (ou disco não-durável): chama ``fetch`` e grava o resultado cru,
+        sobrescrevendo o arquivo velho -- inclusive o provisório, que nunca vira hit mas passa a
+        ser a última leitura disponível para o fallback. Ausência (``None``) não é gravada.
 
         ``is_durable`` é **injetado**, não decidido aqui: este cache guarda o JSON cru e não
         conhece a forma do payload (ver o docstring do módulo), e é
@@ -132,14 +132,10 @@ class OfficialEventCache:
         payload = fetch(event_id)
         if payload is None:
             return em_disco, em_disco is not None
-        if not is_durable(payload):
-            logger.debug(
-                "Evento %d não foi gravado no cache: o payload não é registro durável "
-                "(o card ainda enche e o resultado ainda não saiu).",
-                event_id,
-            )
-            return payload, False
-
+        # O provisório também vai para o disco, sobrescrevendo o retrato anterior: ele nunca é
+        # servido no lugar de uma busca (o hit acima exige durável), só no fallback sem busca --
+        # e aí a última leitura vale mais que a primeira. Antes de 2026-12-10 ele não era
+        # gravado, e o UFC 335 seguiu com o card de 2026-10-15 até a véspera do evento.
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
         logger.debug("Evento %d gravado no cache em %s", event_id, path)

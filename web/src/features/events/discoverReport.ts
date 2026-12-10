@@ -1,5 +1,8 @@
 import { ApiError } from "@/api/client";
-import type { CatalogDiscoverReportOut } from "@/api/schema";
+import type {
+  CatalogDiscoverReportOut,
+  CatalogSyncStatusOut,
+} from "@/api/schema";
 
 /*
   Leitura do relatório da varredura de catálogo: funções puras, sem DOM e sem
@@ -97,4 +100,90 @@ export function discoverCostSentence(report: CatalogDiscoverReportOut): string {
   return report.requests_spent === 1
     ? "1 requisição à fonte oficial, sem gastar quota."
     : `${String(report.requests_spent)} requisições à fonte oficial, sem gastar quota.`;
+}
+
+function plural(n: number, singular: string, plural: string): string {
+  return `${String(n)} ${n === 1 ? singular : plural}`;
+}
+
+/**
+ * O que o passo **escreveu**: eventos criados e lutas alteradas. Desde
+ * 2026-12-10 o `discover` é o passo completo da sincronização automática (só a
+ * fonte oficial), e cada número daqui é um campo do contrato — nenhum é
+ * inferido.
+ *
+ * `events_failed > 0` é dito com a consequência: o evento ficou como estava e a
+ * próxima execução (sozinha, a cada 6 horas) tenta de novo.
+ */
+export function discoverSyncSentence(report: CatalogDiscoverReportOut): string {
+  const lutas: string[] = [];
+  if (report.bouts_inserted > 0) {
+    lutas.push(
+      plural(
+        report.bouts_inserted,
+        "luta acrescentada aos cards",
+        "lutas acrescentadas aos cards",
+      ),
+    );
+  }
+  if (report.bouts_promoted > 0) {
+    lutas.push(
+      plural(
+        report.bouts_promoted,
+        "promovida a realizada",
+        "promovidas a realizadas",
+      ),
+    );
+  }
+  if (report.bouts_cancelled > 0) {
+    lutas.push(
+      plural(
+        report.bouts_cancelled,
+        "cancelada por não ter acontecido no evento",
+        "canceladas por não terem acontecido no evento",
+      ),
+    );
+  }
+
+  const partes: string[] = [];
+  if (report.events_created > 0) {
+    partes.push(
+      `${plural(report.events_created, "evento criado", "eventos criados")}.`,
+    );
+  }
+  if (lutas.length > 0) {
+    const ultima = lutas.pop() ?? "";
+    const lista = lutas.length > 0 ? `${lutas.join(", ")} e ${ultima}` : ultima;
+    partes.push(`${lista}.`);
+  }
+  if (partes.length === 0) {
+    partes.push("Nenhum evento criado e nenhuma luta alterada.");
+  }
+  if (report.events_failed > 0) {
+    partes.push(
+      `${plural(report.events_failed, "evento não pôde ser lido", "eventos não puderam ser lidos")} da fonte oficial; a próxima sincronização tenta de novo.`,
+    );
+  }
+  return partes.join(" ");
+}
+
+/**
+ * A SPA dispara a sincronização sozinha quando a última é **antiga** — a outra
+ * metade da decisão de 2026-12-10 (a API já roda o passo ao subir e a cada
+ * `interval_hours`). Antiga é: nenhuma neste processo da API, ou mais velha que
+ * o intervalo. Nunca dispara com uma em curso: a API serializa, e a segunda
+ * ficaria só esperando a primeira terminar.
+ */
+export function isCatalogSyncStale(
+  status: CatalogSyncStatusOut,
+  now: Date,
+): boolean {
+  if (status.running) {
+    return false;
+  }
+  if (status.last_finished_at === null) {
+    return true;
+  }
+  const idadeMs = now.getTime() - new Date(status.last_finished_at).getTime();
+  return idadeMs > status.interval_hours * 3600 * 1000;
 }

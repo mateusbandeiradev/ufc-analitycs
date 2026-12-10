@@ -228,14 +228,24 @@ def test_rebusca_duravel_sobrescreve_o_arquivo_velho(tmp_path: Path) -> None:
     assert fonte.chamadas == 0
 
 
-def test_payload_upcoming_buscado_nao_vai_para_o_disco(tmp_path: Path) -> None:
-    """Evento que ainda não aconteceu não é gravado -- mesma regra da ausência.
+def test_payload_upcoming_buscado_sobrescreve_o_retrato_velho_em_disco(tmp_path: Path) -> None:
+    """O provisório buscado **vai** para o disco, sobrescrevendo o retrato anterior.
 
-    "Ausência não é cacheada" porque gravá-la congelaria o buraco; gravar o provisório
-    congelaria o **retrato**, que é o defeito que esta correção conserta. Só registro definitivo
-    vai para o disco.
+    Antes ele não era gravado, e o disco guardava para sempre o primeiro retrato do evento: o
+    UFC 335 (1349) seguia com o card de 6 lutas de 2026-10-15 às vésperas do evento, e era esse
+    arquivo que voltava no modo offline ou quando a origem falhava. Gravar não congela nada
+    porque a durabilidade continua decidindo o **hit**: o provisório em disco nunca substitui uma
+    busca (``test_payload_upcoming_em_disco_nao_e_hit_e_dispara_rebusca``). O que muda é que o
+    fallback passa a ser a **última** leitura, não a primeira.
     """
     cache = OfficialEventCache(tmp_path)
+    arquivo = tmp_path / f"event_live_{_UPCOMING_EVENT_ID}.json"
+    retrato_velho = _raw(_UPCOMING_EVENT_ID)
+    detalhe = retrato_velho["LiveEventDetail"]
+    assert isinstance(detalhe, dict)
+    detalhe["FightCard"] = detalhe["FightCard"][:1]
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    arquivo.write_text(json.dumps(retrato_velho), encoding="utf-8")
 
     payload, cache_hit = cache.get_or_fetch(
         _UPCOMING_EVENT_ID,
@@ -245,7 +255,7 @@ def test_payload_upcoming_buscado_nao_vai_para_o_disco(tmp_path: Path) -> None:
 
     assert payload == _raw(_UPCOMING_EVENT_ID)
     assert not cache_hit
-    assert not (tmp_path / f"event_live_{_UPCOMING_EVENT_ID}.json").exists()
+    assert json.loads(arquivo.read_text(encoding="utf-8")) == _raw(_UPCOMING_EVENT_ID)
 
 
 def test_ausencia_na_fonte_continua_sem_ir_para_o_disco(tmp_path: Path) -> None:

@@ -28,8 +28,9 @@ class BoutStatus(StrEnum):
     ainda não ocorreu como se fosse passado. ``COMPLETED`` é o default do model -- é ele que
     preserva a semântica de toda escrita que existia antes da coluna.
 
-    ``CANCELLED`` é a luta agendada que **não vai acontecer**: a fonte oficial publicou um
-    dos lutadores dela contra outro adversário no mesmo card (troca de última hora). Ela não é
+    ``CANCELLED`` é a luta agendada que **não aconteceu** naquele evento: a fonte oficial
+    publicou um dos lutadores contra outro adversário (troca de última hora), ou encerrou o
+    evento sem nenhum dos dois no card (luta riscada ou remarcada). Ela não é
     apagada porque pode ter predições registradas, e não é reaproveitada porque a predição
     seria avaliada contra outra luta. Todo leitor de luta realizada filtra ``COMPLETED``, então
     ela fica fora de features, histórico e head-to-head sem mudança neles.

@@ -347,6 +347,27 @@ def test_item_do_passado_nao_e_criado(db_session: Session) -> None:
     assert criado is not None and criado.ufc_event_id == "1348"
 
 
+def test_com_corte_para_tras_o_evento_recente_que_passou_e_criado(db_session: Session) -> None:
+    """``since`` estende o escopo para trás: o Fight Night que passou sem ninguém rodar a CLI.
+
+    Caso real de 2026-12-10: os Fight Nights 1348 (21/11) e 1352 (05/12) já estavam ``Final`` e
+    nunca entraram, porque o escopo era só o futuro. O corte continua existindo -- medido, a
+    janela inteira desde 2010 criaria nove eventos antigos que não devem entrar --, e quem o
+    escolhe é o chamador. Sem ``since``, o comportamento é o de antes (só o futuro).
+    """
+    antigo = _item(event_id="1124", name="UFC 282", local_date=date(2022, 12, 10))
+    recente = _item(local_date=_HOJE - timedelta(days=10))
+
+    report = create_missing_events(
+        db_session, _scan(antigo, recente), today=_HOJE, since=_HOJE - timedelta(days=365)
+    )
+
+    assert report.future_items == 1
+    assert len(report.created) == 1
+    criado = db_session.get(Event, report.created[0])
+    assert criado is not None and criado.ufc_event_id == "1348"
+
+
 def test_evento_de_hoje_entra_no_escopo(db_session: Session) -> None:
     """A fronteira é inclusiva: o evento de hoje ainda não aconteceu e tem de estar no acervo."""
     de_hoje = _item(event_id="1332", name="UFC Fight Night: Hoje", local_date=_HOJE)

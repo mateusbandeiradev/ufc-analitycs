@@ -10,6 +10,7 @@ import { BOUT_DETAIL_FIXTURES, BOUT_FIXTURES } from "@/mocks/bouts";
 import { EVENT_PREDICTION_FIXTURES } from "@/mocks/eventPrediction";
 import {
   CATALOG_DISCOVER_REPORT_FIXTURE,
+  catalogSyncStatusFinishedAt,
   EVENT_SYNC_REPORT_FIXTURE,
 } from "@/mocks/eventSync";
 import {
@@ -160,6 +161,12 @@ export const handlers = [
 
   http.post("*/api/v1/catalog/discover", () =>
     HttpResponse.json(CATALOG_DISCOVER_REPORT_FIXTURE),
+  ),
+
+  // Sincronização automática RECENTE por padrão: nenhum teste dispara a
+  // varredura sozinho sem pedir (quem testa o disparo sobrescreve).
+  http.get("*/api/v1/catalog/sync-status", () =>
+    HttpResponse.json(catalogSyncStatusFinishedAt(new Date().toISOString())),
   ),
 
   // Detalhe da luta com stats granulares: 404 quando o id não existe no acervo.

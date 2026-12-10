@@ -197,9 +197,15 @@ def future_catalog_items(scan: CatalogScan, *, today: date) -> tuple[OfficialCat
 
 
 def create_missing_events(
-    session: Session, scan: CatalogScan, *, today: date
+    session: Session, scan: CatalogScan, *, today: date, since: date | None = None
 ) -> EventCreationReport:
     """Cria os eventos futuros do catálogo que o acervo não tem; **não** comita.
+
+    ``since`` estende o escopo **para trás**, até essa data: é o que a sincronização automática
+    usa para pegar o evento recente que passou sem ninguém rodar a CLI (os Fight Nights 1348 e
+    1352, em 2026-12-10). Sem ele, o escopo é só o futuro. O corte é do chamador porque é
+    medição, não regra: a janela inteira desde 2010 criaria nove eventos antigos indevidos, e
+    365 dias criam exatamente os que faltam.
 
     Idempotente por **estado**, como o resto da ingestão: não há flag "já criado". A segunda
     execução reencontra cada item pelo ``ufc_event_id`` que a primeira carimbou e insere zero.
@@ -219,7 +225,7 @@ def create_missing_events(
     A trava de data (``UNDATABLE``) vem **antes** de todas: um item que não se sabe datar não
     deveria nem procurar candidato, porque a própria janela de busca dependeria da data suspeita.
     """
-    itens = future_catalog_items(scan, today=today)
+    itens = future_catalog_items(scan, today=today if since is None else min(since, today))
     criados: list[int] = []
     pulados: list[tuple[str, EventSkipReason]] = []
 
@@ -350,7 +356,7 @@ def _log_skip(item: OfficialCatalogItem, motivo: EventSkipReason) -> None:
 
 
 def _log_report(report: EventCreationReport) -> None:
-    """Resumo da execução -- e o ponteiro para a semente, exatamente onde ele é útil."""
+    """Resumo da execução. O ponteiro para a semente da Cito fica na CLI (``main``)."""
     logger.info(
         "Criação de evento pelo catálogo oficial (source=%s): %d evento(s) criado(s) de %d item "
         "futuro(s) considerado(s); %d recusado(s). Custo zero de quota.",
@@ -359,14 +365,6 @@ def _log_report(report: EventCreationReport) -> None:
         report.future_items,
         len(report.skipped),
     )
-    if not report.future_items:
-        logger.warning(
-            "A varredura não trouxe NENHUM evento futuro, e nada foi criado. Ou o cache está "
-            "frio e a fonte oficial está inalcançável, ou o catálogo mudou de forma. A semente "
-            "da Cito é 'python -m ingestion.cito.sync_scheduled --confirmar-gasto-de-quota' -- "
-            "ela GASTA QUOTA do free tier de 500/mês e passa pelo gate humano, então é decisão "
-            "sua, nunca desvio automático deste comando."
-        )
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -400,12 +398,23 @@ def main(argv: Sequence[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO)
     args = _parse_args(argv)
     with SessionLocal() as session:
-        create_missing_events(
+        report = create_missing_events(
             session,
             discover_official_catalog(UfcOfficialClient(), OfficialEventCache(args.cache_dir)),
             today=datetime.now(UTC).date(),
         )
         session.commit()
+    # O ponteiro para a semente vive só na CLI: a sincronização automática da API chama
+    # ``create_missing_events`` a cada 6 horas, e repetir ali uma sugestão de gastar quota seria
+    # ruído -- ou convite.
+    if not report.future_items:
+        logger.warning(
+            "A varredura não trouxe NENHUM evento futuro, e nada foi criado. Ou o cache está "
+            "frio e a fonte oficial está inalcançável, ou o catálogo mudou de forma. A semente "
+            "da Cito é 'python -m ingestion.cito.sync_scheduled --confirmar-gasto-de-quota' -- "
+            "ela GASTA QUOTA do free tier de 500/mês e passa pelo gate humano, então é decisão "
+            "sua, nunca desvio automático deste comando."
+        )
 
 
 if __name__ == "__main__":

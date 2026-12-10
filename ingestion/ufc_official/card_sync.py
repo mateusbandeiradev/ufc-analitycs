@@ -260,9 +260,14 @@ def insert_missing_bouts(
         elif decisao is not None:
             planejadas.append(decisao)
 
+    riscadas = _scratched_bouts(official, persistido, ids_da_fonte=ids_da_fonte)
+
     # FASE 2 -- escrever. Só chega aqui o que a fase 1 liberou.
     inseridas: list[int] = []
     canceladas: list[int] = []
+    for bout_id in riscadas:
+        _cancel_bout(session, bout_id)
+        canceladas.append(bout_id)
     for planejada in planejadas:
         if planejada.cancels is not None:
             _cancel_bout(session, planejada.cancels)
@@ -488,6 +493,40 @@ def _replaced_bout(
     return luta.bout_id
 
 
+# Estados em que o evento ACABOU na fonte: o card publicado é o card que aconteceu. ``Canceled``
+# fica de fora de propósito -- evento cancelado tem card vazio, e cancelar todas as lutas dele é
+# decisão que nenhum caso real pediu ainda.
+_ENDED_EVENT_STATUSES = frozenset({"Final", "Over"})
+
+
+def _scratched_bouts(
+    official: UfcOfficialEvent, persistido: _PersistedCard, *, ids_da_fonte: frozenset[str]
+) -> list[int]:
+    """Lutas agendadas que o evento encerrado não teve: riscadas do card ou movidas de evento.
+
+    Casos reais (2026-12-10): ``Petroski x Bekoev`` (810) e ``Nascimento x Sadykhov`` (812)
+    riscadas; ``Bonfim x Brady`` (811) movida para 2027-01-23. Cancela só com prova por
+    identificador, e só depois de o evento acabar:
+
+    - o evento está ``Final``/``Over`` -- o card de evento por vir ainda muda;
+    - a luta está ``scheduled``;
+    - os **dois** cantos têm ``ufc_fighter_id`` e **nenhum** está no card oficial.
+
+    Canto sem id pode ser grafia divergente de uma luta do card (o caso do Kropschot), e aí a
+    luta fica como está.
+    """
+    if official.status not in _ENDED_EVENT_STATUSES:
+        return []
+    riscadas: list[int] = []
+    for luta in persistido.bouts:
+        if luta.status is not BoutStatus.SCHEDULED or len(luta.corners) != _CORNERS_PER_BOUT:
+            continue
+        ids = [canto.ufc_fighter_id for canto in luta.corners]
+        if all(i is not None and i not in ids_da_fonte for i in ids):
+            riscadas.append(luta.bout_id)
+    return riscadas
+
+
 def _cancel_bout(session: Session, bout_id: int) -> None:
     """Marca a luta agendada como ``cancelled``; cantos, desfecho e ``source`` ficam intactos."""
     luta = session.get(Bout, bout_id)
@@ -647,7 +686,8 @@ def _log_report(
         )
     if canceladas:
         logger.info(
-            "Evento %d: %d luta(s) agendada(s) cancelada(s) por troca de adversário -- %s. "
+            "Evento %d: %d luta(s) agendada(s) cancelada(s) -- troca de adversário, luta riscada "
+            "ou movida de evento: %s. "
             "Seguem no acervo, com cantos e predições, fora do card.",
             event_id,
             len(canceladas),

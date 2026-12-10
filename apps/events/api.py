@@ -28,12 +28,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from apps.bouts.models import Bout
+from apps.events.auto_sync import run_catalog_sync, sync_status
 from apps.events.models import Event
 from apps.events.schemas import (
     BoutCardFighterOut,
     BoutCardOut,
     BoutHighlightOut,
     CatalogDiscoverReportOut,
+    CatalogSyncStatusOut,
     EventDetailOut,
     EventHighlightsOut,
     EventOut,
@@ -53,10 +55,12 @@ from apps.events.selectors import (
     summarize_event_bouts,
 )
 from apps.events.services import (
+    CatalogSyncReport,
     EventSyncSources,
     MissingOfficialEventIdError,
-    discover_official_event_ids,
+    database_today,
     sync_event_outcomes,
+    sync_official_catalog,
 )
 from apps.fighters.models import Fighter
 from apps.predictions.schemas import MatchupFighterOut
@@ -72,7 +76,7 @@ from ingestion.ufc_official.client import UfcOfficialClient
 from ingestion.ufc_official.dto import UfcOfficialContractError, UfcOfficialError
 from ingestion.ufc_official.outcome import UfcOfficialOutcomeError
 from ingestion.ufc_official.promotion import load_official_event
-from mma_analytics.db import get_session
+from mma_analytics.db import SessionLocal, get_session
 from mma_analytics.pagination import Page, PageParams, page_params
 from mma_analytics.settings import settings
 
@@ -439,9 +443,18 @@ def discover_catalog_endpoint(
 
     É este endpoint que desbloqueia os eventos agendados sem identificador, para os quais o
     ``POST /events/{id}/sync`` responde 409 ``missing_official_id``.
+
+    Desde 2026-12-10 é o **passo completo** da sincronização automática
+    (``services.sync_official_catalog``): além de carimbar, cria os eventos que faltam, completa
+    os cards e promove os resultados -- só com a fonte oficial, nunca a Cito. O mesmo passo roda
+    sozinho ao subir a API e a cada 6 horas; este endpoint é o que a SPA chama para forçá-lo, e
+    as execuções nunca se sobrepõem (``auto_sync.run_catalog_sync``).
     """
+    hoje = database_today(session)
     try:
-        relatorio = discover_official_event_ids(session, client=client, cache=cache)
+        relatorio = run_catalog_sync(
+            lambda: sync_official_catalog(session, client=client, cache=cache, today=hoje)
+        )
     except UfcOfficialContractError as exc:
         raise HTTPException(
             status_code=500, detail=_detalhe("source_contract_changed", str(exc))
@@ -454,4 +467,37 @@ def discover_catalog_endpoint(
         mapped=relatorio.mapped,
         still_unmapped=relatorio.still_unmapped,
         requests_spent=relatorio.requests_spent,
+        events_created=relatorio.events_created,
+        bouts_inserted=relatorio.bouts_inserted,
+        bouts_promoted=relatorio.bouts_promoted,
+        bouts_cancelled=relatorio.bouts_cancelled,
+        events_failed=relatorio.events_failed,
     )
+
+
+@catalog_router.get("/sync-status", response_model=CatalogSyncStatusOut)
+def catalog_sync_status_endpoint() -> CatalogSyncStatusOut:
+    """Estado da sincronização automática: a SPA dispara o ``discover`` quando ela é antiga."""
+    estado = sync_status()
+    return CatalogSyncStatusOut(
+        running=estado.running,
+        last_started_at=estado.last_started_at,
+        last_finished_at=estado.last_finished_at,
+        last_error=estado.last_error,
+        interval_hours=settings.auto_sync_interval_hours,
+    )
+
+
+def scheduled_catalog_sync() -> CatalogSyncReport:
+    """Uma execução do agendador: sessão própria, cliente real, o mesmo cache do endpoint.
+
+    A data corrente é a do **Postgres**, o mesmo relógio de ``_event_already_happened``.
+    """
+    with SessionLocal() as session:
+        hoje = database_today(session)
+        return sync_official_catalog(
+            session,
+            client=UfcOfficialClient(),
+            cache=OfficialEventCache(_OFFICIAL_CACHE_DIR),
+            today=hoje,
+        )

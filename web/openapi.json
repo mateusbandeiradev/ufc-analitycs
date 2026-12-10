@@ -416,7 +416,7 @@
           "catalog"
         ],
         "summary": "Discover Catalog Endpoint",
-        "description": "Varre o cat\u00e1logo oficial e grava ``events.ufc_event_id`` nos eventos que a fonte corrobora.\n\nOpera\u00e7\u00e3o de manuten\u00e7\u00e3o de **cat\u00e1logo**, n\u00e3o de um evento: uma execu\u00e7\u00e3o mapeia **todos** os\npendentes da janela, n\u00e3o s\u00f3 o evento que o humano clicou. Custa dezenas de requisi\u00e7\u00f5es\nsequenciais, sem paralelismo (decis\u00e3o do M7, para n\u00e3o parecer abuso da origem), e **zero\nquota** -- a fonte oficial \u00e9 gratuita e o gate da Cito n\u00e3o se aplica a ela (RF-09, D-05).\n\n\u00c9 este endpoint que desbloqueia os eventos agendados sem identificador, para os quais o\n``POST /events/{id}/sync`` responde 409 ``missing_official_id``.",
+        "description": "Varre o cat\u00e1logo oficial e grava ``events.ufc_event_id`` nos eventos que a fonte corrobora.\n\nOpera\u00e7\u00e3o de manuten\u00e7\u00e3o de **cat\u00e1logo**, n\u00e3o de um evento: uma execu\u00e7\u00e3o mapeia **todos** os\npendentes da janela, n\u00e3o s\u00f3 o evento que o humano clicou. Custa dezenas de requisi\u00e7\u00f5es\nsequenciais, sem paralelismo (decis\u00e3o do M7, para n\u00e3o parecer abuso da origem), e **zero\nquota** -- a fonte oficial \u00e9 gratuita e o gate da Cito n\u00e3o se aplica a ela (RF-09, D-05).\n\n\u00c9 este endpoint que desbloqueia os eventos agendados sem identificador, para os quais o\n``POST /events/{id}/sync`` responde 409 ``missing_official_id``.\n\nDesde 2026-12-10 \u00e9 o **passo completo** da sincroniza\u00e7\u00e3o autom\u00e1tica\n(``services.sync_official_catalog``): al\u00e9m de carimbar, cria os eventos que faltam, completa\nos cards e promove os resultados -- s\u00f3 com a fonte oficial, nunca a Cito. O mesmo passo roda\nsozinho ao subir a API e a cada 6 horas; este endpoint \u00e9 o que a SPA chama para for\u00e7\u00e1-lo, e\nas execu\u00e7\u00f5es nunca se sobrep\u00f5em (``auto_sync.run_catalog_sync``).",
         "operationId": "discover_catalog_endpoint_api_v1_catalog_discover_post",
         "responses": {
           "200": {
@@ -434,6 +434,28 @@
           },
           "502": {
             "description": "Fonte oficial indispon\u00edvel (official_source_unavailable)"
+          }
+        }
+      }
+    },
+    "/api/v1/catalog/sync-status": {
+      "get": {
+        "tags": [
+          "catalog"
+        ],
+        "summary": "Catalog Sync Status Endpoint",
+        "description": "Estado da sincroniza\u00e7\u00e3o autom\u00e1tica: a SPA dispara o ``discover`` quando ela \u00e9 antiga.",
+        "operationId": "catalog_sync_status_endpoint_api_v1_catalog_sync_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogSyncStatusOut"
+                }
+              }
+            }
           }
         }
       }
@@ -1619,7 +1641,7 @@
           "cancelled"
         ],
         "title": "BoutStatus",
-        "description": "A luta j\u00e1 aconteceu, ou est\u00e1 apenas agendada?\n\nExiste porque ``bouts`` passou a comportar luta **sem** resultado (card por vir, M9):\nsem esta coluna, a pipeline de features e o hist\u00f3rico do lutador tratariam uma luta que\nainda n\u00e3o ocorreu como se fosse passado. ``COMPLETED`` \u00e9 o default do model -- \u00e9 ele que\npreserva a sem\u00e2ntica de toda escrita que existia antes da coluna.\n\n``CANCELLED`` \u00e9 a luta agendada que **n\u00e3o vai acontecer**: a fonte oficial publicou um\ndos lutadores dela contra outro advers\u00e1rio no mesmo card (troca de \u00faltima hora). Ela n\u00e3o \u00e9\napagada porque pode ter predi\u00e7\u00f5es registradas, e n\u00e3o \u00e9 reaproveitada porque a predi\u00e7\u00e3o\nseria avaliada contra outra luta. Todo leitor de luta realizada filtra ``COMPLETED``, ent\u00e3o\nela fica fora de features, hist\u00f3rico e head-to-head sem mudan\u00e7a neles."
+        "description": "A luta j\u00e1 aconteceu, ou est\u00e1 apenas agendada?\n\nExiste porque ``bouts`` passou a comportar luta **sem** resultado (card por vir, M9):\nsem esta coluna, a pipeline de features e o hist\u00f3rico do lutador tratariam uma luta que\nainda n\u00e3o ocorreu como se fosse passado. ``COMPLETED`` \u00e9 o default do model -- \u00e9 ele que\npreserva a sem\u00e2ntica de toda escrita que existia antes da coluna.\n\n``CANCELLED`` \u00e9 a luta agendada que **n\u00e3o aconteceu** naquele evento: a fonte oficial\npublicou um dos lutadores contra outro advers\u00e1rio (troca de \u00faltima hora), ou encerrou o\nevento sem nenhum dos dois no card (luta riscada ou remarcada). Ela n\u00e3o \u00e9\napagada porque pode ter predi\u00e7\u00f5es registradas, e n\u00e3o \u00e9 reaproveitada porque a predi\u00e7\u00e3o\nseria avaliada contra outra luta. Todo leitor de luta realizada filtra ``COMPLETED``, ent\u00e3o\nela fica fora de features, hist\u00f3rico e head-to-head sem mudan\u00e7a neles."
       },
       "CardBoutPredictionOut": {
         "properties": {
@@ -1729,16 +1751,98 @@
           "requests_spent": {
             "type": "integer",
             "title": "Requests Spent"
+          },
+          "events_created": {
+            "type": "integer",
+            "title": "Events Created"
+          },
+          "bouts_inserted": {
+            "type": "integer",
+            "title": "Bouts Inserted"
+          },
+          "bouts_promoted": {
+            "type": "integer",
+            "title": "Bouts Promoted"
+          },
+          "bouts_cancelled": {
+            "type": "integer",
+            "title": "Bouts Cancelled"
+          },
+          "events_failed": {
+            "type": "integer",
+            "title": "Events Failed"
           }
         },
         "type": "object",
         "required": [
           "mapped",
           "still_unmapped",
-          "requests_spent"
+          "requests_spent",
+          "events_created",
+          "bouts_inserted",
+          "bouts_promoted",
+          "bouts_cancelled",
+          "events_failed"
         ],
         "title": "CatalogDiscoverReportOut",
         "description": "Relat\u00f3rio da varredura de cat\u00e1logo. **Sem quota** (D-05): a fonte oficial \u00e9 gratuita.\n\n``mapped`` conta eventos que **ganharam** ``ufc_event_id`` nesta execu\u00e7\u00e3o -- medido pelo\nestado (pendentes antes menos pendentes depois), nunca pela narra\u00e7\u00e3o do relat\u00f3rio de\ncobertura, que conta \"corroborado pela fonte\" e num rerun devolveria o total inteiro de novo."
+      },
+      "CatalogSyncStatusOut": {
+        "properties": {
+          "running": {
+            "type": "boolean",
+            "title": "Running"
+          },
+          "last_started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Started At"
+          },
+          "last_finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Finished At"
+          },
+          "last_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Error"
+          },
+          "interval_hours": {
+            "type": "number",
+            "title": "Interval Hours"
+          }
+        },
+        "type": "object",
+        "required": [
+          "running",
+          "last_started_at",
+          "last_finished_at",
+          "last_error",
+          "interval_hours"
+        ],
+        "title": "CatalogSyncStatusOut",
+        "description": "Estado da sincroniza\u00e7\u00e3o autom\u00e1tica, que a SPA consulta para decidir se dispara.\n\n``last_finished_at`` \u00e9 o fim da \u00faltima execu\u00e7\u00e3o **bem-sucedida**; ``None`` quando ainda n\u00e3o\nhouve uma neste processo."
       },
       "CommonOpponentBoutOut": {
         "properties": {

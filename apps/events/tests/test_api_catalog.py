@@ -120,7 +120,18 @@ def test_discover_offline_mapeia_o_evento_pendente_sem_gastar_requisicao(
         resposta = client.post("/api/v1/catalog/discover")
 
     assert resposta.status_code == 200
-    assert resposta.json() == {"mapped": 1, "still_unmapped": 0, "requests_spent": 0}
+    # O evento é de 2022: fora do recorte de 365 dias da sincronização automática, então o
+    # passo só carimba -- não cria, não insere, não promove.
+    assert resposta.json() == {
+        "mapped": 1,
+        "still_unmapped": 0,
+        "requests_spent": 0,
+        "events_created": 0,
+        "bouts_inserted": 0,
+        "bouts_promoted": 0,
+        "bouts_cancelled": 0,
+        "events_failed": 0,
+    }
     db_session.flush()
     db_session.expire_all()
     recarregado = db_session.get(Event, evento.id)
@@ -146,7 +157,16 @@ def test_discover_mede_o_estado_e_nao_a_narracao_do_relatorio(
         segunda = client.post("/api/v1/catalog/discover")
 
     assert primeira.json()["mapped"] == 1
-    assert segunda.json() == {"mapped": 0, "still_unmapped": 0, "requests_spent": 0}
+    assert segunda.json() == {
+        "mapped": 0,
+        "still_unmapped": 0,
+        "requests_spent": 0,
+        "events_created": 0,
+        "bouts_inserted": 0,
+        "bouts_promoted": 0,
+        "bouts_cancelled": 0,
+        "events_failed": 0,
+    }
 
 
 def test_discover_online_declara_todas_as_requisicoes_inclusive_as_ausencias(
@@ -174,6 +194,11 @@ def test_discover_online_declara_todas_as_requisicoes_inclusive_as_ausencias(
         "mapped": 0,
         "still_unmapped": 1,
         "requests_spent": FRONTIER_MISS_STREAK,
+        "events_created": 0,
+        "bouts_inserted": 0,
+        "bouts_promoted": 0,
+        "bouts_cancelled": 0,
+        "events_failed": 0,
     }
     assert transporte.requisicoes == FRONTIER_MISS_STREAK
 
@@ -239,3 +264,22 @@ def test_fixtures_de_catalogo_continuam_legiveis_como_cache(tmp_path: Path) -> N
 
     assert str(bruto["LiveEventDetail"]["EventId"]) == _UFC_EVENT_ID
     assert bruto["LiveEventDetail"]["Name"] == _NOME
+
+
+def test_status_da_sincronizacao_reflete_a_ultima_execucao(
+    db_session: Session, tmp_path: Path
+) -> None:
+    """A SPA dispara o passo quando a última execução é antiga; é este GET que ela consulta."""
+    from apps.events import auto_sync
+
+    auto_sync.reset_state_for_tests()
+    with _client(db_session, cache_dir=_cache_com_a_captura(tmp_path), client=None) as client:
+        antes = client.get("/api/v1/catalog/sync-status").json()
+        client.post("/api/v1/catalog/discover")
+        depois = client.get("/api/v1/catalog/sync-status").json()
+
+    assert antes["last_finished_at"] is None
+    assert antes["running"] is False
+    assert depois["last_finished_at"] is not None
+    assert depois["last_error"] is None
+    assert depois["interval_hours"] > 0

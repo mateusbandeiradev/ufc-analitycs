@@ -209,11 +209,11 @@ describe("HomePage — tabela de próximos", () => {
     const proximos = await screen.findByRole("region", { name: /próximos/i });
     expect(
       await within(proximos).findByRole("button", {
-        name: /mapear catálogo/i,
+        name: /sincronizar catálogo/i,
       }),
     ).toBeInTheDocument();
     expect(
-      screen.getAllByRole("button", { name: /mapear catálogo/i }),
+      screen.getAllByRole("button", { name: /sincronizar catálogo/i }),
     ).toHaveLength(1);
   });
 

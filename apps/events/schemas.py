@@ -24,7 +24,7 @@ rotula "calculado, não oficial".
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -205,3 +205,24 @@ class CatalogDiscoverReportOut(BaseModel):
     mapped: int  # eventos que ganharam ``ufc_event_id`` nesta execução
     still_unmapped: int  # eventos da janela que seguem sem identificador
     requests_spent: int  # requisições à fonte oficial; dezenas, sequenciais, sem paralelismo
+    # Desde 2026-12-10 o discover é o passo completo da sincronização automática (só a fonte
+    # oficial, zero quota): além de carimbar, cria o que falta, completa cards e promove.
+    events_created: int  # eventos do catálogo (últimos 365 dias em diante) criados agora
+    bouts_inserted: int  # lutas acrescentadas a cards incompletos
+    bouts_promoted: int  # lutas agendadas promovidas a realizadas
+    bouts_cancelled: int  # agendadas que não aconteceram: troca, riscada ou remarcada
+    events_failed: int  # eventos pulados por falha da origem; a próxima execução tenta de novo
+
+
+class CatalogSyncStatusOut(BaseModel):
+    """Estado da sincronização automática, que a SPA consulta para decidir se dispara.
+
+    ``last_finished_at`` é o fim da última execução **bem-sucedida**; ``None`` quando ainda não
+    houve uma neste processo.
+    """
+
+    running: bool
+    last_started_at: datetime | None
+    last_finished_at: datetime | None
+    last_error: str | None
+    interval_hours: float

@@ -8,6 +8,7 @@ import {
   CATALOG_DISCOVER_REPORT_FIXTURE,
   CATALOG_DISCOVER_REPORT_NO_GAIN_FIXTURE,
   CATALOG_DISCOVER_REPORT_NOTHING_PENDING_FIXTURE,
+  catalogSyncStatusFinishedAt,
 } from "@/mocks/eventSync";
 import { server } from "@/mocks/server";
 import { renderWithProviders } from "@/test/renderWithProviders";
@@ -20,33 +21,66 @@ async function renderPanel(): Promise<{
   const user = userEvent.setup();
   renderWithProviders(<CatalogDiscoverPanel />);
   const botao = await screen.findByRole("button", {
-    name: /mapear catálogo/i,
+    name: /sincronizar catálogo/i,
   });
   return { user, botao };
 }
 
 describe("CatalogDiscoverPanel — a ação antes do clique", () => {
-  it("oferece a varredura e diz o que ela faz, sem prometer evento novo", async () => {
-    /*
-      A varredura grava `events.ufc_event_id` nos eventos **já persistidos**
-      (`ingestion/ufc_official/discovery.py:426`): ela não cria evento nenhum e
-      não ingere card. A descrição não pode sugerir o contrário — prometer o que
-      a ação não faz é a linhagem de defeito que esta SPEC nasceu para fechar.
-    */
+  it("diz o que o passo faz: eventos, cards e resultados, só pela fonte oficial", async () => {
     await renderPanel();
 
-    const descricao = screen.getByText(/identificador que a sincronização/i);
-    expect(descricao).toBeInTheDocument();
-    expect(descricao.textContent).not.toMatch(/traz|baixa|novos eventos/i);
+    const descricao = screen.getByText(/cria os eventos que faltam/i);
+    expect(descricao).toHaveTextContent(/fonte oficial/i);
+    expect(descricao).toHaveTextContent(/quota/i);
   });
 
-  it("avisa que a varredura é longa e não gasta quota, antes de o usuário clicar", async () => {
-    // Os dois custos são fatos distintos: dezenas de requisições sequenciais
-    // (tempo) e zero quota (dinheiro). O endpoint declara os dois no contrato.
+  it("diz que o passo também roda sozinho", async () => {
     await renderPanel();
 
-    const descricao = screen.getByText(/dezenas de requisições/i);
-    expect(descricao).toHaveTextContent(/quota/i);
+    expect(screen.getByText(/a cada 6 horas/i)).toBeInTheDocument();
+  });
+});
+
+describe("CatalogDiscoverPanel — o disparo automático", () => {
+  function contarVarreduras(): () => number {
+    let chamadas = 0;
+    server.use(
+      http.post("*/api/v1/catalog/discover", () => {
+        chamadas += 1;
+        return HttpResponse.json(CATALOG_DISCOVER_REPORT_FIXTURE);
+      }),
+    );
+    return () => chamadas;
+  }
+
+  it("dispara sozinho quando a última sincronização é antiga", async () => {
+    const chamadas = contarVarreduras();
+    server.use(
+      http.get("*/api/v1/catalog/sync-status", () =>
+        HttpResponse.json(
+          catalogSyncStatusFinishedAt(
+            new Date(Date.now() - 7 * 3600 * 1000).toISOString(),
+          ),
+        ),
+      ),
+    );
+
+    renderWithProviders(<CatalogDiscoverPanel />);
+
+    expect(await screen.findByText(/2 eventos criados/i)).toBeInTheDocument();
+    expect(chamadas()).toBe(1);
+  });
+
+  it("não dispara quando a última sincronização é recente", async () => {
+    const chamadas = contarVarreduras();
+
+    renderWithProviders(<CatalogDiscoverPanel />);
+
+    expect(
+      await screen.findByText(/última sincronização/i),
+    ).toBeInTheDocument();
+    expect(chamadas()).toBe(0);
   });
 });
 
@@ -68,7 +102,7 @@ describe("CatalogDiscoverPanel — o estado em voo", () => {
 
     // Um minuto de silêncio é indistinguível de travamento, e a varredura são
     // dezenas de requisições sequenciais.
-    const fase = await screen.findByText(/mapeando o catálogo/i);
+    const fase = await screen.findByText(/sincronizando o catálogo/i);
     expect(fase).toBeInTheDocument();
     expect(botao).toBeDisabled();
 
@@ -76,7 +110,9 @@ describe("CatalogDiscoverPanel — o estado em voo", () => {
     expect(
       await screen.findByText(/3 eventos ganharam o identificador/i),
     ).toBeInTheDocument();
-    expect(screen.queryByText(/mapeando o catálogo/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/sincronizando o catálogo/i),
+    ).not.toBeInTheDocument();
   });
 
   it("dois cliques disparam UMA varredura", async () => {

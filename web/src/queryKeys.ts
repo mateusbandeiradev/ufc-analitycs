@@ -33,6 +33,10 @@ export const queryKeys = {
   // no cache.
   eventPrediction: (id: number) => ["event", id, "prediction"] as const,
   bout: (id: number) => ["bout", id] as const,
+  // Estado da sincronização automática do catálogo oficial (GET
+  // /catalog/sync-status). Fora da raiz `events` de propósito: invalidar as
+  // listas não deve refazer a pergunta "a última sincronização é antiga?".
+  catalogSyncStatus: () => ["catalog", "sync-status"] as const,
   headToHead: (a: number | null, b: number | null) =>
     ["head-to-head", a, b] as const,
   matchup: (a: number | null, b: number | null) => ["matchup", a, b] as const,

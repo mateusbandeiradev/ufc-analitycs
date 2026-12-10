@@ -70,6 +70,8 @@ export type BlockCoverage = MatchupBlockInfluenceOut["coverage"];
 export type EventSyncReportOut = components["schemas"]["EventSyncReportOut"];
 export type CatalogDiscoverReportOut =
   components["schemas"]["CatalogDiscoverReportOut"];
+export type CatalogSyncStatusOut =
+  components["schemas"]["CatalogSyncStatusOut"];
 
 /**
  * Fonte de menor precedência **acionada** pela sincronização; o significado

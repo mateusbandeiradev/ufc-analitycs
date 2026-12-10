@@ -1,4 +1,5 @@
 import type {
+  CatalogSyncStatusOut,
   CatalogDiscoverReportOut,
   EventSyncReportOut,
 } from "@/api/schema";
@@ -109,6 +110,11 @@ export const CATALOG_DISCOVER_REPORT_FIXTURE: CatalogDiscoverReportOut = {
   mapped: 3,
   still_unmapped: 8,
   requests_spent: 41,
+  events_created: 2,
+  bouts_inserted: 26,
+  bouts_promoted: 24,
+  bouts_cancelled: 2,
+  events_failed: 0,
 };
 
 /**
@@ -123,6 +129,11 @@ export const CATALOG_DISCOVER_REPORT_NO_GAIN_FIXTURE: CatalogDiscoverReportOut =
     mapped: 0,
     still_unmapped: 3,
     requests_spent: 41,
+    events_created: 0,
+    bouts_inserted: 0,
+    bouts_promoted: 0,
+    bouts_cancelled: 0,
+    events_failed: 0,
   };
 
 /**
@@ -137,4 +148,28 @@ export const CATALOG_DISCOVER_REPORT_NOTHING_PENDING_FIXTURE: CatalogDiscoverRep
     mapped: 0,
     still_unmapped: 0,
     requests_spent: 12,
+    events_created: 0,
+    bouts_inserted: 0,
+    bouts_promoted: 0,
+    bouts_cancelled: 0,
+    events_failed: 0,
   };
+
+/**
+ * Estado da sincronização automática **recente**: o padrão dos handlers, para
+ * que nenhum teste dispare a varredura sem pedir. Quem exercita o disparo
+ * automático sobrescreve com `catalogSyncStatusFinishedAt(null)` ou uma data
+ * antiga.
+ */
+export function catalogSyncStatusFinishedAt(
+  lastFinishedAt: string | null,
+  running = false,
+): CatalogSyncStatusOut {
+  return {
+    running,
+    last_started_at: lastFinishedAt,
+    last_finished_at: lastFinishedAt,
+    last_error: null,
+    interval_hours: 6,
+  };
+}

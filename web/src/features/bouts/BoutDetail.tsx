@@ -143,7 +143,7 @@ function ScheduledBout({
             </p>
             <p className="mt-1 text-sm text-muted-foreground">
               {cancelled
-                ? "Um dos lutadores foi trocado antes do evento. O confronto abaixo não aconteceu e não faz parte do card."
+                ? "O confronto abaixo não aconteceu neste evento: foi trocado de adversário, riscado do card ou remarcado."
                 : "Quando ela acontecer, o box-score round a round aparece aqui. Até lá, só existe o confronto marcado."}
             </p>
           </div>

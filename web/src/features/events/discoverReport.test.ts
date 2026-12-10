@@ -6,12 +6,24 @@ import {
   discoverCostSentence,
   discoverErrorMessage,
   discoverMappedSentence,
+  discoverSyncSentence,
+  isCatalogSyncStale,
 } from "@/features/events/discoverReport";
 
 function relatorio(
   campos: Partial<CatalogDiscoverReportOut>,
 ): CatalogDiscoverReportOut {
-  return { mapped: 0, still_unmapped: 0, requests_spent: 0, ...campos };
+  return {
+    mapped: 0,
+    still_unmapped: 0,
+    requests_spent: 0,
+    events_created: 0,
+    bouts_inserted: 0,
+    bouts_promoted: 0,
+    bouts_cancelled: 0,
+    events_failed: 0,
+    ...campos,
+  };
 }
 
 describe("discoverMappedSentence — o que a varredura mudou de estado", () => {
@@ -129,5 +141,75 @@ describe("discoverErrorMessage — a frase pela regra de repetir", () => {
     expect(discoverErrorMessage(new ApiError(0, "x"))).toMatch(
       /não foi possível falar com a api/i,
     );
+  });
+});
+
+describe("discoverSyncSentence — o que o passo escreveu", () => {
+  const base = {
+    mapped: 0,
+    still_unmapped: 0,
+    requests_spent: 0,
+    events_created: 0,
+    bouts_inserted: 0,
+    bouts_promoted: 0,
+    bouts_cancelled: 0,
+    events_failed: 0,
+  };
+
+  it("sem efeito nenhum, diz que nada mudou", () => {
+    expect(discoverSyncSentence(base)).toBe(
+      "Nenhum evento criado e nenhuma luta alterada.",
+    );
+  });
+
+  it("conta eventos criados, lutas acrescentadas, promovidas e canceladas", () => {
+    expect(
+      discoverSyncSentence({
+        ...base,
+        events_created: 2,
+        bouts_inserted: 26,
+        bouts_promoted: 24,
+        bouts_cancelled: 1,
+      }),
+    ).toBe(
+      "2 eventos criados. 26 lutas acrescentadas aos cards, 24 promovidas a realizadas e 1 cancelada por não ter acontecido no evento.",
+    );
+  });
+
+  it("declara o evento que falhou, sem esconder que a próxima tenta de novo", () => {
+    expect(discoverSyncSentence({ ...base, events_failed: 1 })).toBe(
+      "Nenhum evento criado e nenhuma luta alterada. 1 evento não pôde ser lido da fonte oficial; a próxima sincronização tenta de novo.",
+    );
+  });
+});
+
+describe("isCatalogSyncStale — quando a SPA dispara sozinha", () => {
+  const agora = new Date("2026-12-10T18:00:00Z");
+  const status = (last: string | null, running = false) => ({
+    running,
+    last_started_at: last,
+    last_finished_at: last,
+    last_error: null,
+    interval_hours: 6,
+  });
+
+  it("dispara quando nunca houve sincronização neste processo da API", () => {
+    expect(isCatalogSyncStale(status(null), agora)).toBe(true);
+  });
+
+  it("dispara quando a última passou do intervalo", () => {
+    expect(isCatalogSyncStale(status("2026-12-10T11:59:00Z"), agora)).toBe(
+      true,
+    );
+  });
+
+  it("não dispara quando a última é recente", () => {
+    expect(isCatalogSyncStale(status("2026-12-10T17:00:00Z"), agora)).toBe(
+      false,
+    );
+  });
+
+  it("não dispara enquanto uma está rodando", () => {
+    expect(isCatalogSyncStale(status(null, true), agora)).toBe(false);
   });
 });

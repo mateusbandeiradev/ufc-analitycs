@@ -34,7 +34,12 @@ from apps.fighters.models import Fighter
 from ingestion.normalize import normalize_name
 from ingestion.ufc_official.cache import OfficialEventCache
 from ingestion.ufc_official.client import UfcOfficialClient
-from ingestion.ufc_official.dto import UfcOfficialError, UfcOfficialEvent, parse_event
+from ingestion.ufc_official.dto import (
+    UfcOfficialError,
+    UfcOfficialEvent,
+    UfcOfficialFighter,
+    parse_event,
+)
 from ingestion.ufc_official.outcome import UfcOfficialOutcomeError
 from ingestion.ufc_official.promotion import load_official_event, promote_event_bouts
 
@@ -635,3 +640,105 @@ def test_carregador_oficial_propaga_falha_de_transporte(tmp_path: Path) -> None:
 
     with pytest.raises(UfcOfficialError):
         load_official_event(_EVENT_ID, cache=OfficialEventCache(tmp_path), client=transporte.client)
+
+
+# --------------------------------------------------------------------------- #
+# Casamento por identificador quando o nome diverge (2026-12-10)
+# --------------------------------------------------------------------------- #
+#
+# Casos reais que sobraram agendados depois da sincronização automática:
+# - 9142 (evento 830): persistida "Matthieu Duclos", fonte "Matthieu Letho-Duclos" -- os dois
+#   cantos têm ``ufc_fighter_id``, e ele é o mesmo da fonte;
+# - 9024 (evento 810): persistida "Joseph Kropschot" (sem id), fonte "Joe Kropschot" -- o outro
+#   canto (Nick Klein) tem id.
+
+
+def _evento_da_luta(session: Session, bout_id: int) -> int:
+    luta = session.get(Bout, bout_id)
+    assert luta is not None
+    return luta.event_id
+
+
+def _renomeia(session: Session, fighter_id: int, nome: str, ufc_fighter_id: str | None) -> None:
+    lutador = session.get(Fighter, fighter_id)
+    assert lutador is not None
+    lutador.name = nome
+    lutador.name_normalized = normalize_name(nome)
+    lutador.ufc_fighter_id = ufc_fighter_id
+    session.flush()
+
+
+def _cantos_da_fonte(official: UfcOfficialEvent, fight_id: int) -> dict[Corner, UfcOfficialFighter]:
+    fight = next(f for f in official.fight_card if f.fight_id == fight_id)
+    return {canto.corner: canto for canto in fight.fighters}
+
+
+def _carimba(session: Session, nome: str, ufc_fighter_id: str) -> int:
+    fighter_id = _fighter_id(session, nome)
+    lutador = session.get(Fighter, fighter_id)
+    assert lutador is not None
+    lutador.ufc_fighter_id = ufc_fighter_id
+    session.flush()
+    return fighter_id
+
+
+def _nome_do(canto: UfcOfficialFighter) -> str:
+    return f"{canto.name.first_name} {canto.name.last_name}".strip()
+
+
+def test_nome_divergente_casa_pelo_par_de_identificadores(db_session: Session) -> None:
+    """Os dois cantos com ``ufc_fighter_id`` igual ao da fonte: é a mesma luta, promove."""
+    official = _oficial()
+    bout_ids = _semeia_card(db_session, official)
+    cantos = _cantos_da_fonte(official, _BLUE_WINNER_FIGHT_ID)
+    vermelho, azul = cantos[Corner.RED], cantos[Corner.BLUE]
+    _carimba(db_session, _nome_do(azul), str(azul.fighter_id))
+    vermelho_id = _carimba(db_session, _nome_do(vermelho), str(vermelho.fighter_id))
+    _renomeia(
+        db_session, vermelho_id, f"{_nome_do(vermelho)} Grafia Antiga", str(vermelho.fighter_id)
+    )
+
+    relatorio = promote_event_bouts(
+        db_session, _evento_da_luta(db_session, bout_ids[_BLUE_WINNER_FIGHT_ID]), lambda: official
+    )
+
+    luta = _luta_persistida(db_session, bout_ids[_BLUE_WINNER_FIGHT_ID])
+    assert bout_ids[_BLUE_WINNER_FIGHT_ID] in relatorio.promoted
+    assert luta.status is BoutStatus.COMPLETED
+    assert luta.winner_id == _fighter_id(db_session, _nome_do(azul))
+
+
+def test_canto_sem_id_casa_pela_ancora_e_pelo_sobrenome(db_session: Session) -> None:
+    """Um canto casa por id; o outro, sem id, tem o mesmo sobrenome do adversário da fonte."""
+    official = _oficial()
+    bout_ids = _semeia_card(db_session, official)
+    cantos = _cantos_da_fonte(official, _BLUE_WINNER_FIGHT_ID)
+    vermelho, azul = cantos[Corner.RED], cantos[Corner.BLUE]
+    _carimba(db_session, _nome_do(vermelho), str(vermelho.fighter_id))
+    azul_id = _fighter_id(db_session, _nome_do(azul))
+    sobrenome = azul.name.last_name
+    _renomeia(db_session, azul_id, f"Apelido {sobrenome}", None)
+
+    relatorio = promote_event_bouts(
+        db_session, _evento_da_luta(db_session, bout_ids[_BLUE_WINNER_FIGHT_ID]), lambda: official
+    )
+
+    luta = _luta_persistida(db_session, bout_ids[_BLUE_WINNER_FIGHT_ID])
+    assert bout_ids[_BLUE_WINNER_FIGHT_ID] in relatorio.promoted
+    assert luta.winner_id == azul_id
+
+
+def test_canto_sem_id_de_sobrenome_diferente_nao_casa(db_session: Session) -> None:
+    """Sem sobrenome igual, o canto sem id pode ser outra pessoa (troca): nunca casar no escuro."""
+    official = _oficial()
+    bout_ids = _semeia_card(db_session, official)
+    cantos = _cantos_da_fonte(official, _BLUE_WINNER_FIGHT_ID)
+    vermelho, azul = cantos[Corner.RED], cantos[Corner.BLUE]
+    _carimba(db_session, _nome_do(vermelho), str(vermelho.fighter_id))
+    _renomeia(db_session, _fighter_id(db_session, _nome_do(azul)), "Outra Pessoa", None)
+
+    relatorio = promote_event_bouts(
+        db_session, _evento_da_luta(db_session, bout_ids[_BLUE_WINNER_FIGHT_ID]), lambda: official
+    )
+
+    assert bout_ids[_BLUE_WINNER_FIGHT_ID] in relatorio.unmatched

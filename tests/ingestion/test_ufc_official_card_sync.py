@@ -832,3 +832,94 @@ def test_luta_realizada_nunca_e_cancelada(db_session: Session) -> None:
     assert (official.fight_card[0].fight_id, CardSkipReason.NEEDS_REVIEW) in relatorio.skipped
     db_session.refresh(antiga)
     assert antiga.status is BoutStatus.COMPLETED
+
+
+# --------------------------------------------------------------------------- #
+# Luta riscada ou movida: evento encerrado sem ela no card (2026-12-10)
+# --------------------------------------------------------------------------- #
+#
+# Casos reais: 9071 Petroski x Bekoev (810) e 9065 Nascimento x Sadykhov (812), riscadas; 9025
+# Bonfim x Brady (811), movida para o evento de 2027-01-23. Nenhum dos quatro lutadores está no
+# card oficial do evento, e o evento já acabou.
+
+
+def _semeia_luta_fora_do_card(
+    session: Session,
+    evento: Event,
+    *,
+    ids: tuple[str | None, str | None] = ("888888881", "888888882"),
+    status: BoutStatus = BoutStatus.SCHEDULED,
+) -> Bout:
+    luta = Bout(event_id=evento.id, status=status, source=_SOURCE_PREEXISTENTE)
+    session.add(luta)
+    session.flush()
+    for indice, (ufc_id, corner) in enumerate(zip(ids, (Corner.RED, Corner.BLUE), strict=True)):
+        nome = f"Lutador Riscado {indice}"
+        lutador = Fighter(
+            name=nome,
+            name_normalized=normalize_name(nome),
+            nickname=None,
+            date_of_birth=date(1990, 1, 1),
+            ufc_fighter_id=ufc_id,
+            wins=0,
+            losses=0,
+            draws=0,
+            source=_SOURCE_PREEXISTENTE,
+        )
+        session.add(lutador)
+        session.flush()
+        session.add(
+            BoutFighter(
+                bout_id=luta.id, fighter_id=lutador.id, corner=corner, source=_SOURCE_PREEXISTENTE
+            )
+        )
+    session.flush()
+    return luta
+
+
+def test_luta_riscada_de_evento_encerrado_e_cancelada(db_session: Session) -> None:
+    official = _oficial(_FINAL_EVENT_ID)
+    evento = _semeia_evento(db_session, official)
+    riscada = _semeia_luta_fora_do_card(db_session, evento)
+
+    relatorio = insert_missing_bouts(db_session, evento.id, official)
+
+    assert riscada.id in relatorio.cancelled
+    db_session.refresh(riscada)
+    assert riscada.status is BoutStatus.CANCELLED
+
+
+def test_luta_fora_do_card_sem_identificador_nao_e_cancelada(db_session: Session) -> None:
+    """Sem id nos dois cantos, pode ser grafia divergente de uma luta do card: não cancela."""
+    official = _oficial(_FINAL_EVENT_ID)
+    evento = _semeia_evento(db_session, official)
+    luta = _semeia_luta_fora_do_card(db_session, evento, ids=("888888881", None))
+
+    relatorio = insert_missing_bouts(db_session, evento.id, official)
+
+    assert luta.id not in relatorio.cancelled
+    db_session.refresh(luta)
+    assert luta.status is BoutStatus.SCHEDULED
+
+
+def test_luta_fora_do_card_de_evento_por_vir_nao_e_cancelada(db_session: Session) -> None:
+    """O card de evento ``Upcoming`` ainda muda: ausência ali não é prova de nada."""
+    official = _oficial(_UPCOMING_EVENT_ID)
+    evento = _semeia_evento(db_session, official)
+    luta = _semeia_luta_fora_do_card(db_session, evento)
+
+    relatorio = insert_missing_bouts(db_session, evento.id, official)
+
+    assert luta.id not in relatorio.cancelled
+    db_session.refresh(luta)
+    assert luta.status is BoutStatus.SCHEDULED
+
+
+def test_luta_realizada_fora_do_card_nunca_e_cancelada(db_session: Session) -> None:
+    official = _oficial(_FINAL_EVENT_ID)
+    evento = _semeia_evento(db_session, official)
+    luta = _semeia_luta_fora_do_card(db_session, evento, status=BoutStatus.COMPLETED)
+
+    relatorio = insert_missing_bouts(db_session, evento.id, official)
+
+    assert luta.id not in relatorio.cancelled

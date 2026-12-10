@@ -1,11 +1,22 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { Radar } from "lucide-react";
+import { useEffect, useRef } from "react";
 
 import {
   discoverCostSentence,
   discoverErrorMessage,
   discoverMappedSentence,
+  discoverSyncSentence,
+  isCatalogSyncStale,
 } from "@/features/events/discoverReport";
 import { useCatalogDiscover } from "@/features/events/useCatalogDiscover";
+import { useCatalogSyncStatus } from "@/features/events/useCatalogSyncStatus";
+import { queryKeys } from "@/queryKeys";
+
+const DATA_HORA = new Intl.DateTimeFormat("pt-BR", {
+  dateStyle: "short",
+  timeStyle: "short",
+});
 
 /**
  * A varredura de catálogo oferecida como ação própria — o gatilho que a
@@ -22,14 +33,45 @@ import { useCatalogDiscover } from "@/features/events/useCatalogDiscover";
  * O painel mora acima da lista de "Próximos" — a seção em que a ausência se
  * manifesta —, e por ficar fora da `<ul>` não é descendente de link nenhum.
  *
- * O que ele **não** promete: evento novo. A varredura escreve
- * `events.ufc_event_id` nos eventos já persistidos e nada mais; nem cria evento,
- * nem ingere card. A cópia nomeia exatamente isso, porque prometer o que a ação
- * não faz é a linhagem de defeito que esta SPEC nasceu para fechar.
+ * Desde 2026-12-10 a ação é o **passo completo** da sincronização automática:
+ * cria os eventos que faltam, completa os cards, cancela trocas de adversário e
+ * promove resultados — só pela fonte oficial, sem quota. Ele roda sozinho na API
+ * (ao subir e a cada `interval_hours`) **e** aqui, quando o painel monta e a
+ * última execução é antiga (`isCatalogSyncStale`). O botão força na hora.
  */
 export function CatalogDiscoverPanel() {
   const { start, isPending, report, error } = useCatalogDiscover();
   const mensagemDeErro = discoverErrorMessage(error);
+  const queryClient = useQueryClient();
+  const { data: status } = useCatalogSyncStatus();
+
+  // Disparo automático: no máximo um por montagem do painel.
+  const disparou = useRef(false);
+  useEffect(() => {
+    if (disparou.current || isPending || status === undefined) {
+      return;
+    }
+    if (isCatalogSyncStale(status, new Date())) {
+      disparou.current = true;
+      start();
+    }
+  }, [status, isPending, start]);
+
+  // A execução agendada terminou enquanto a tela estava aberta: as listas e os
+  // cards podem ter mudado. O disparo pela própria tela já invalida no hook.
+  const ultimoFim = status?.last_finished_at ?? null;
+  const fimVisto = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (status === undefined) {
+      return;
+    }
+    if (fimVisto.current !== undefined && fimVisto.current !== ultimoFim) {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.eventsRoot() });
+    }
+    fimVisto.current = ultimoFim;
+  }, [status, ultimoFim, queryClient]);
+
+  const rodandoNaApi = status?.running === true && !isPending;
 
   return (
     <div className="mb-3 grid gap-2 rounded-lg border border-dashed border-border bg-card/50 px-4 py-3">
@@ -49,19 +91,35 @@ export function CatalogDiscoverPanel() {
           className="inline-flex items-center gap-1.5 rounded-sm border border-belt-gold/50 px-2.5 py-1 font-display text-[0.7rem] font-semibold uppercase tracking-widest text-belt-gold transition-colors motion-reduce:transition-none hover:border-belt-gold hover:bg-belt-gold/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:border-border disabled:text-muted-foreground/60 disabled:hover:bg-transparent"
         >
           <Radar aria-hidden="true" className="size-3" />
-          Mapear catálogo
+          Sincronizar catálogo
         </button>
       </div>
 
       <p className="max-w-prose text-xs text-muted-foreground">
-        Casa os eventos do acervo com o catálogo oficial e grava o identificador
-        que a sincronização exige. São dezenas de requisições sequenciais à
-        fonte oficial, e nenhuma delas gasta quota.
+        Cria os eventos que faltam, completa os cards e promove os resultados
+        lendo só a fonte oficial — nenhuma quota gasta. São dezenas de
+        requisições sequenciais.
+      </p>
+      <p className="max-w-prose text-xs text-muted-foreground">
+        Roda sozinho ao abrir o app e a cada{" "}
+        {String(status?.interval_hours ?? 6)} horas.
+        {status?.last_finished_at ? (
+          <>
+            {" "}
+            Última sincronização:{" "}
+            {DATA_HORA.format(new Date(status.last_finished_at))}.
+          </>
+        ) : null}
       </p>
 
       {isPending ? (
         <p role="status" className="text-xs text-muted-foreground">
-          Mapeando o catálogo…
+          Sincronizando o catálogo…
+        </p>
+      ) : null}
+      {rodandoNaApi ? (
+        <p role="status" className="text-xs text-muted-foreground">
+          A sincronização automática está rodando…
         </p>
       ) : null}
 
@@ -74,8 +132,8 @@ export function CatalogDiscoverPanel() {
       {/*
         O recibo fica DENTRO do painel, diferente do relatório do `sync`, que
         precisa de um pai que sobreviva: lá a linha migra de seção e o botão
-        desmonta. Aqui a varredura não muda nada que as listas mostrem, então o
-        painel que produziu o relatório é o mesmo que segue na tela para exibi-lo.
+        desmonta. Aqui o painel não pertence a linha nenhuma, então o que produziu
+        o relatório é o mesmo que segue na tela para exibi-lo.
       */}
       {report === null ? null : (
         <div
@@ -83,6 +141,9 @@ export function CatalogDiscoverPanel() {
           className="grid gap-1 border-t border-border/60 pt-2"
         >
           <p className="text-sm text-foreground">
+            {discoverSyncSentence(report)}
+          </p>
+          <p className="text-xs text-muted-foreground">
             {discoverMappedSentence(report)}
           </p>
           <p className="font-mono text-xs tabular-nums text-muted-foreground">

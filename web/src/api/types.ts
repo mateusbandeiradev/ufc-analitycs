@@ -214,8 +214,34 @@ export interface paths {
          *
          *     É este endpoint que desbloqueia os eventos agendados sem identificador, para os quais o
          *     ``POST /events/{id}/sync`` responde 409 ``missing_official_id``.
+         *
+         *     Desde 2026-12-10 é o **passo completo** da sincronização automática
+         *     (``services.sync_official_catalog``): além de carimbar, cria os eventos que faltam, completa
+         *     os cards e promove os resultados -- só com a fonte oficial, nunca a Cito. O mesmo passo roda
+         *     sozinho ao subir a API e a cada 6 horas; este endpoint é o que a SPA chama para forçá-lo, e
+         *     as execuções nunca se sobrepõem (``auto_sync.run_catalog_sync``).
          */
         post: operations["discover_catalog_endpoint_api_v1_catalog_discover_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/catalog/sync-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Catalog Sync Status Endpoint
+         * @description Estado da sincronização automática: a SPA dispara o ``discover`` quando ela é antiga.
+         */
+        get: operations["catalog_sync_status_endpoint_api_v1_catalog_sync_status_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -584,8 +610,9 @@ export interface components {
          *     ainda não ocorreu como se fosse passado. ``COMPLETED`` é o default do model -- é ele que
          *     preserva a semântica de toda escrita que existia antes da coluna.
          *
-         *     ``CANCELLED`` é a luta agendada que **não vai acontecer**: a fonte oficial publicou um
-         *     dos lutadores dela contra outro adversário no mesmo card (troca de última hora). Ela não é
+         *     ``CANCELLED`` é a luta agendada que **não aconteceu** naquele evento: a fonte oficial
+         *     publicou um dos lutadores contra outro adversário (troca de última hora), ou encerrou o
+         *     evento sem nenhum dos dois no card (luta riscada ou remarcada). Ela não é
          *     apagada porque pode ter predições registradas, e não é reaproveitada porque a predição
          *     seria avaliada contra outra luta. Todo leitor de luta realizada filtra ``COMPLETED``, então
          *     ela fica fora de features, histórico e head-to-head sem mudança neles.
@@ -634,6 +661,35 @@ export interface components {
             still_unmapped: number;
             /** Requests Spent */
             requests_spent: number;
+            /** Events Created */
+            events_created: number;
+            /** Bouts Inserted */
+            bouts_inserted: number;
+            /** Bouts Promoted */
+            bouts_promoted: number;
+            /** Bouts Cancelled */
+            bouts_cancelled: number;
+            /** Events Failed */
+            events_failed: number;
+        };
+        /**
+         * CatalogSyncStatusOut
+         * @description Estado da sincronização automática, que a SPA consulta para decidir se dispara.
+         *
+         *     ``last_finished_at`` é o fim da última execução **bem-sucedida**; ``None`` quando ainda não
+         *     houve uma neste processo.
+         */
+        CatalogSyncStatusOut: {
+            /** Running */
+            running: boolean;
+            /** Last Started At */
+            last_started_at: string | null;
+            /** Last Finished At */
+            last_finished_at: string | null;
+            /** Last Error */
+            last_error: string | null;
+            /** Interval Hours */
+            interval_hours: number;
         };
         /**
          * CommonOpponentBoutOut
@@ -1525,6 +1581,26 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    catalog_sync_status_endpoint_api_v1_catalog_sync_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogSyncStatusOut"];
+                };
             };
         };
     };

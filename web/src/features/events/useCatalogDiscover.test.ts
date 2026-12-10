@@ -119,53 +119,41 @@ describe("useCatalogDiscover — a guarda contra trabalho duplicado", () => {
   });
 });
 
-describe("useCatalogDiscover — o que a varredura NÃO invalida", () => {
-  it("deixa as listas de evento intactas, porque nada que elas mostram muda", async () => {
+describe("useCatalogDiscover — o que a varredura invalida", () => {
+  it("invalida listas, detalhe de evento e de luta, mas nunca o palpite", async () => {
     /*
-      A varredura escreve **uma** coluna, `events.ufc_event_id`
-      (`ingestion/ufc_official/discovery.py:362`), e nenhum GET da SPA a expõe:
-      `EventOut` e `EventDetailOut` publicam `id`, `name`, `date`, `location` e
-      `source`, e mais nada. Invalidar aqui refetcharia as duas listas e o último
-      evento da Home para devolver byte por byte o mesmo conteúdo.
+      Desde 2026-12-10 o `discover` é o passo completo da sincronização
+      automática: cria evento, insere luta no card, cancela troca de adversário
+      e promove resultado. As listas, o detalhe do evento e o da luta mudam.
 
-      É o oposto do `sync`, que promove luta e muda a partição past/upcoming — lá
-      a invalidação é obrigatória, e no `onSettled`. A diferença está no que cada
-      endpoint escreve, não em preferência de estilo.
+      O palpite (`["event", id, "prediction"]`) fica DE FORA: `GET
+      /predict/event/{id}` escreve em `bout_predictions`, e refetchá-lo sobre
+      lutas recém-promovidas registraria palpite de luta já realizada.
     */
-    const chamadas = espionarVarredura();
+    espionarVarredura();
     const { queryClient, wrapper } = setup();
 
-    const listaProximos = queryKeys.events({
-      when: "upcoming",
-      limit: 10,
-      offset: 0,
-    });
-    const listaRealizados = queryKeys.events({
-      when: "past",
-      limit: 10,
-      offset: 0,
-    });
-    queryClient.setQueryData(listaProximos, { items: [], total: 0 });
-    queryClient.setQueryData(listaRealizados, { items: [], total: 0 });
+    const lista = queryKeys.events({ when: "upcoming", limit: 10, offset: 0 });
+    queryClient.setQueryData(lista, { items: [], total: 0 });
     queryClient.setQueryData(queryKeys.latestEvent(), { id: 42 });
+    queryClient.setQueryData(queryKeys.event(808), { id: 808 });
+    queryClient.setQueryData(queryKeys.eventPrediction(808), { bouts: [] });
+    queryClient.setQueryData(queryKeys.bout(9009), { id: 9009 });
 
     const { result } = renderHook(() => useCatalogDiscover(), { wrapper });
     act(() => {
       result.current.start();
     });
-
     await waitFor(() => {
       expect(result.current.report).not.toBeNull();
     });
 
-    // A contagem não é vácuo: a varredura rodou de fato e concluiu.
-    expect(chamadas()).toBe(1);
-    expect(queryClient.getQueryState(listaProximos)?.isInvalidated).toBe(false);
-    expect(queryClient.getQueryState(listaRealizados)?.isInvalidated).toBe(
-      false,
-    );
-    expect(
-      queryClient.getQueryState(queryKeys.latestEvent())?.isInvalidated,
-    ).toBe(false);
+    const invalidada = (key: readonly unknown[]) =>
+      queryClient.getQueryState(key)?.isInvalidated;
+    expect(invalidada(lista)).toBe(true);
+    expect(invalidada(queryKeys.latestEvent())).toBe(true);
+    expect(invalidada(queryKeys.event(808))).toBe(true);
+    expect(invalidada(queryKeys.bout(9009))).toBe(true);
+    expect(invalidada(queryKeys.eventPrediction(808))).toBe(false);
   });
 });

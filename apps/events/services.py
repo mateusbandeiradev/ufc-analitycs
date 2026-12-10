@@ -22,11 +22,14 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date, timedelta
 from typing import Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from apps.bouts.enums import BoutStatus
+from apps.bouts.models import Bout
 from apps.events.models import Event
 from ingestion.cito.client import CitoError, QuotaExceededError
 from ingestion.cito.outcome_fallback import (
@@ -40,12 +43,20 @@ from ingestion.ufc_official.cache import OfficialEventCache
 from ingestion.ufc_official.card_sync import insert_missing_bouts
 from ingestion.ufc_official.client import UfcOfficialClient
 from ingestion.ufc_official.discovery import (
+    CatalogScan,
     discover_official_catalog,
     map_official_event_ids,
     select_window_events,
 )
-from ingestion.ufc_official.dto import UfcOfficialEvent
-from ingestion.ufc_official.promotion import promote_event_bouts
+from ingestion.ufc_official.dto import (
+    UfcOfficialContractError,
+    UfcOfficialError,
+    UfcOfficialEvent,
+    is_durable_event_payload,
+    parse_event,
+)
+from ingestion.ufc_official.event_sync import create_missing_events
+from ingestion.ufc_official.promotion import load_official_event, promote_event_bouts
 
 logger = logging.getLogger(__name__)
 
@@ -414,6 +425,14 @@ def discover_official_event_ids(
     **Sem gate de quota** (D-05): a fonte é gratuita, sem autenticação e sem teto documentado. O
     ``client=None`` é o modo offline, em que nada é requisitado.
     """
+    relatorio, _scan = _discover(session, client=client, cache=cache)
+    return relatorio
+
+
+def _discover(
+    session: Session, *, client: UfcOfficialClient | None, cache: OfficialEventCache
+) -> tuple[CatalogDiscoverReport, CatalogScan]:
+    """A varredura com o carimbo; devolve também o ``CatalogScan``, que a criação reusa."""
     pendentes_antes = _unmapped_window_event_ids(session)
     scan = discover_official_catalog(client, cache)
     map_official_event_ids(session, scan)
@@ -435,7 +454,7 @@ def discover_official_event_ids(
         relatorio.still_unmapped,
         relatorio.requests_spent,
     )
-    return relatorio
+    return relatorio, scan
 
 
 def _unmapped_window_event_ids(session: Session) -> set[int]:
@@ -447,3 +466,145 @@ def _unmapped_window_event_ids(session: Session) -> set[int]:
     protege.
     """
     return {event.id for event in select_window_events(session) if event.ufc_event_id is None}
+
+
+# Recorte para trás da sincronização automática. Medido em 2026-12-10 contra o catálogo em cache:
+# a janela inteira (desde 2010) criaria nove eventos antigos indevidos -- cancelados da pandemia
+# entre eles --, e 365 dias criam exatamente os dois Fight Nights que faltavam (1348 e 1352).
+AUTO_SYNC_LOOKBACK = timedelta(days=365)
+
+# Evento deste tanto para trás é revisitado mesmo sem luta agendada: é a janela em que a fonte
+# ainda corrige card (troca de adversário publicada depois, luta acrescentada ao card).
+_RECENT = timedelta(days=21)
+
+
+@dataclass(frozen=True)
+class CatalogSyncReport:
+    """O que a sincronização automática MUDOU DE ESTADO -- e o que custou. **Zero quota.**"""
+
+    mapped: int
+    still_unmapped: int
+    requests_spent: int
+    events_created: int
+    bouts_inserted: int
+    bouts_promoted: int
+    bouts_cancelled: int
+    events_failed: int
+
+
+def sync_official_catalog(
+    session: Session,
+    *,
+    client: UfcOfficialClient | None,
+    cache: OfficialEventCache,
+    today: date,
+) -> CatalogSyncReport:
+    """Varre, carimba, cria o que falta, completa os cards e promove; **só a fonte oficial**.
+
+    É o passo que roda sozinho (ao subir a API e a cada 6 horas) e o que o botão força. Junta o
+    que antes eram quatro gestos manuais -- ``discover``, a CLI ``event_sync`` e um clique de
+    sincronização por evento --, e por isso tem de ser seguro para rodar sem ninguém olhando:
+
+    - **Nunca toca a Cito.** O gate humano de quota vale para toda execução que a toque; a reserva
+      continua no clique de ``POST /events/{id}/sync``. Guarda estrutural em
+      ``test_o_passo_automatico_nunca_toca_a_cito``.
+    - **Commita por evento.** Uma falha da origem num evento é contada em ``events_failed`` e o
+      passo segue; nada meio-escrito fica, porque o savepoint do evento é desfeito.
+    - **Contrato mudado sobe.** ``UfcOfficialContractError`` é defeito nosso, não indisponibilidade:
+      engoli-lo faria todo evento falhar em silêncio a cada 6 horas.
+
+    Quais eventos são revisitados: os da janela com ``ufc_event_id``, do recorte de 365 dias em
+    diante, que tenham luta agendada, card vazio, data nos últimos 21 dias ou futura. Os demais
+    estão resolvidos, e revisitá-los só leria o disco à toa.
+    """
+    descoberta, scan = _discover(session, client=client, cache=cache)
+    criacao = create_missing_events(session, scan, today=today, since=today - AUTO_SYNC_LOOKBACK)
+    session.commit()
+
+    inseridas = promovidas = canceladas = falhas = 0
+    for evento in _events_to_sync(session, today=today):
+        event_id, nome = evento.id, evento.name
+        ufc_event_id = int(str(evento.ufc_event_id))
+        try:
+            # Savepoint por evento: a falha desfaz só este evento, nunca o que já foi commitado
+            # nem a transação de quem chamou.
+            with session.begin_nested():
+                oficial = _load_official_for_sync(ufc_event_id, cache=cache, client=client)
+                cartao = insert_missing_bouts(session, event_id, oficial)
+                promocao = promote_event_bouts(session, event_id, _already_loaded(oficial))
+        except UfcOfficialContractError:
+            raise
+        except UfcOfficialError as exc:
+            falhas += 1
+            logger.warning(
+                "Sincronização automática: evento %d (%r) pulado -- %s. Nada dele foi gravado; "
+                "a próxima execução tenta de novo.",
+                event_id,
+                nome,
+                exc,
+            )
+            continue
+        session.commit()
+        inseridas += len(cartao.inserted)
+        canceladas += len(cartao.cancelled)
+        promovidas += len(promocao.promoted)
+
+    relatorio = CatalogSyncReport(
+        mapped=descoberta.mapped,
+        still_unmapped=descoberta.still_unmapped,
+        requests_spent=descoberta.requests_spent,
+        events_created=len(criacao.created),
+        bouts_inserted=inseridas,
+        bouts_promoted=promovidas,
+        bouts_cancelled=canceladas,
+        events_failed=falhas,
+    )
+    logger.info("Sincronização automática do catálogo oficial: %s (zero quota).", relatorio)
+    return relatorio
+
+
+def database_today(session: Session) -> date:
+    """A data corrente do **Postgres** -- o relógio único das comparações de data do app."""
+    hoje = session.scalar(select(func.current_date()))
+    if not isinstance(hoje, date):
+        raise RuntimeError("O Postgres não devolveu a data corrente.")
+    return hoje
+
+
+def _already_loaded(oficial: UfcOfficialEvent) -> Callable[[], UfcOfficialEvent]:
+    """O carregador de ``promote_event_bouts`` para um payload já em mãos."""
+    return lambda: oficial
+
+
+def _events_to_sync(session: Session, *, today: date) -> list[Event]:
+    """Os eventos que a sincronização automática revisita (ver ``sync_official_catalog``)."""
+    agendadas = (
+        select(Bout.id)
+        .where(Bout.event_id == Event.id, Bout.status == BoutStatus.SCHEDULED)
+        .exists()
+    )
+    alguma = select(Bout.id).where(Bout.event_id == Event.id).exists()
+    statement = (
+        select(Event)
+        .where(
+            Event.ufc_event_id.is_not(None),
+            Event.date >= today - AUTO_SYNC_LOOKBACK,
+            agendadas | ~alguma | (Event.date >= today - _RECENT),
+        )
+        .order_by(Event.date, Event.id)
+    )
+    return list(session.scalars(statement))
+
+
+def _load_official_for_sync(
+    ufc_event_id: int, *, cache: OfficialEventCache, client: UfcOfficialClient | None
+) -> UfcOfficialEvent:
+    """O payload do evento: da rede quando há cliente, do disco no modo offline."""
+    if client is not None:
+        return load_official_event(ufc_event_id, cache=cache, client=client)
+    payload, _ = cache.get_or_fetch(
+        ufc_event_id, lambda _alvo: None, is_durable=is_durable_event_payload
+    )
+    if payload is None:
+        raise UfcOfficialError(f"O evento {ufc_event_id} não está no cache (modo offline).")
+    return parse_event(payload, event_id=ufc_event_id)

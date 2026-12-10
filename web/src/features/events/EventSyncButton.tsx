@@ -67,7 +67,7 @@ export function EventSyncButton({ eventId, onSynced }: EventSyncButtonProps) {
       {isPending ? (
         <p role="status" className="text-xs text-muted-foreground">
           {phase === "discovering"
-            ? "Mapeando o catálogo…"
+            ? "Sincronizando o catálogo…"
             : "Buscando o resultado…"}
         </p>
       ) : null}
