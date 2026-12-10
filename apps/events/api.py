@@ -472,6 +472,7 @@ def discover_catalog_endpoint(
         bouts_promoted=relatorio.bouts_promoted,
         bouts_cancelled=relatorio.bouts_cancelled,
         events_failed=relatorio.events_failed,
+        bouts_stats_filled=relatorio.bouts_stats_filled,
     )
 
 

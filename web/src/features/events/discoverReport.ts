@@ -156,6 +156,11 @@ export function discoverSyncSentence(report: CatalogDiscoverReportOut): string {
     const lista = lutas.length > 0 ? `${lutas.join(", ")} e ${ultima}` : ultima;
     partes.push(`${lista}.`);
   }
+  if (report.bouts_stats_filled > 0) {
+    partes.push(
+      `${plural(report.bouts_stats_filled, "luta recebeu estatísticas", "lutas receberam estatísticas")}.`,
+    );
+  }
   if (partes.length === 0) {
     partes.push("Nenhum evento criado e nenhuma luta alterada.");
   }

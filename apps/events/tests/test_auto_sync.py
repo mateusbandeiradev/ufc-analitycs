@@ -24,6 +24,7 @@ _VAZIO = CatalogSyncReport(
     bouts_promoted=0,
     bouts_cancelled=0,
     events_failed=0,
+    bouts_stats_filled=0,
 )
 
 

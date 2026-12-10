@@ -982,3 +982,29 @@ def test_o_escritor_nao_depende_da_cito() -> None:
 
     assert importados, "nenhum import encontrado -- a guarda estaria vazia"
     assert not [modulo for modulo in importados if modulo.startswith("ingestion.cito")]
+
+
+def test_nome_divergente_recebe_o_granular_pelo_identificador(db_session: Session) -> None:
+    """Casos reais de 2026-12-10: 9142 ``Matthieu Duclos`` x ``Letho-Duclos`` (830) e 9024
+    ``Joseph`` x ``Joe Kropschot`` (810) foram promovidos pelo casamento por identificador, mas
+    o granular casava só por nome e os deixava sem estatística. Agora usa o mesmo casamento."""
+    evento = _seed_evento(db_session)
+    bout_ids = _seed_lutas(db_session, evento, fight_ids=[_REAL_FIGHT_ID])
+    for nome, ufc_id in ((_RED_NAME, _RED_FIGHTER_ID), (_BLUE_NAME, _BLUE_FIGHTER_ID)):
+        lutador = db_session.scalars(
+            select(Fighter).where(Fighter.name_normalized == normalize_name(nome))
+        ).one()
+        lutador.ufc_fighter_id = str(ufc_id)
+    till = db_session.scalars(
+        select(Fighter).where(Fighter.name_normalized == normalize_name(_RED_NAME))
+    ).one()
+    till.name = "Darren Till Grafia Antiga"
+    till.name_normalized = normalize_name(till.name)
+    db_session.flush()
+
+    report = sync_event_granular(db_session, evento.id, _oficial(), _Buscador())
+
+    assert report.bouts_filled == (bout_ids[_REAL_FIGHT_ID],)
+    assert report.skipped == ()
+    cantos = _cantos(db_session, bout_ids[_REAL_FIGHT_ID])
+    assert cantos[normalize_name("Darren Till Grafia Antiga")].sig_strikes_landed == 35

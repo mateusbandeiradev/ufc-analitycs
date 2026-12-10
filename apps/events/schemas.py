@@ -212,6 +212,7 @@ class CatalogDiscoverReportOut(BaseModel):
     bouts_promoted: int  # lutas agendadas promovidas a realizadas
     bouts_cancelled: int  # agendadas que não aconteceram: troca, riscada ou remarcada
     events_failed: int  # eventos pulados por falha da origem; a próxima execução tenta de novo
+    bouts_stats_filled: int  # lutas realizadas que receberam box-score e round a round
 
 
 class CatalogSyncStatusOut(BaseModel):

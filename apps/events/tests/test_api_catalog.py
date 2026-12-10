@@ -131,6 +131,7 @@ def test_discover_offline_mapeia_o_evento_pendente_sem_gastar_requisicao(
         "bouts_promoted": 0,
         "bouts_cancelled": 0,
         "events_failed": 0,
+        "bouts_stats_filled": 0,
     }
     db_session.flush()
     db_session.expire_all()
@@ -166,6 +167,7 @@ def test_discover_mede_o_estado_e_nao_a_narracao_do_relatorio(
         "bouts_promoted": 0,
         "bouts_cancelled": 0,
         "events_failed": 0,
+        "bouts_stats_filled": 0,
     }
 
 
@@ -199,6 +201,7 @@ def test_discover_online_declara_todas_as_requisicoes_inclusive_as_ausencias(
         "bouts_promoted": 0,
         "bouts_cancelled": 0,
         "events_failed": 0,
+        "bouts_stats_filled": 0,
     }
     assert transporte.requisicoes == FRONTIER_MISS_STREAK
 

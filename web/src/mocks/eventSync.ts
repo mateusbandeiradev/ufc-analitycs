@@ -115,6 +115,7 @@ export const CATALOG_DISCOVER_REPORT_FIXTURE: CatalogDiscoverReportOut = {
   bouts_promoted: 24,
   bouts_cancelled: 2,
   events_failed: 0,
+  bouts_stats_filled: 24,
 };
 
 /**
@@ -134,6 +135,7 @@ export const CATALOG_DISCOVER_REPORT_NO_GAIN_FIXTURE: CatalogDiscoverReportOut =
     bouts_promoted: 0,
     bouts_cancelled: 0,
     events_failed: 0,
+    bouts_stats_filled: 0,
   };
 
 /**
@@ -153,6 +155,7 @@ export const CATALOG_DISCOVER_REPORT_NOTHING_PENDING_FIXTURE: CatalogDiscoverRep
     bouts_promoted: 0,
     bouts_cancelled: 0,
     events_failed: 0,
+    bouts_stats_filled: 0,
   };
 
 /**

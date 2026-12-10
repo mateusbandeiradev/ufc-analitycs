@@ -671,6 +671,8 @@ export interface components {
             bouts_cancelled: number;
             /** Events Failed */
             events_failed: number;
+            /** Bouts Stats Filled */
+            bouts_stats_filled: number;
         };
         /**
          * CatalogSyncStatusOut

@@ -646,7 +646,7 @@ def _insert_bout(session: Session, event_id: int, corners: dict[Corner, int]) ->
 def _display_name(canto: UfcOfficialFighter) -> str:
     """O nome de exibição de um canto da fonte (``FirstName`` + ``LastName``).
 
-    O mesmo par de campos que ``promotion._normalized_name`` usa para casar. ``name`` guarda a
+    O mesmo par de campos que ``promotion.normalized_source_name`` usa para casar. ``name`` guarda a
     grafia da fonte e ``name_normalized`` guarda a chave -- a normalização acontece em quem
     compara.
     """

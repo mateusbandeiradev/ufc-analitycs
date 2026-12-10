@@ -1771,6 +1771,10 @@
           "events_failed": {
             "type": "integer",
             "title": "Events Failed"
+          },
+          "bouts_stats_filled": {
+            "type": "integer",
+            "title": "Bouts Stats Filled"
           }
         },
         "type": "object",
@@ -1782,7 +1786,8 @@
           "bouts_inserted",
           "bouts_promoted",
           "bouts_cancelled",
-          "events_failed"
+          "events_failed",
+          "bouts_stats_filled"
         ],
         "title": "CatalogDiscoverReportOut",
         "description": "Relat\u00f3rio da varredura de cat\u00e1logo. **Sem quota** (D-05): a fonte oficial \u00e9 gratuita.\n\n``mapped`` conta eventos que **ganharam** ``ufc_event_id`` nesta execu\u00e7\u00e3o -- medido pelo\nestado (pendentes antes menos pendentes depois), nunca pela narra\u00e7\u00e3o do relat\u00f3rio de\ncobertura, que conta \"corroborado pela fonte\" e num rerun devolveria o total inteiro de novo."

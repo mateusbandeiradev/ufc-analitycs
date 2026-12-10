@@ -29,7 +29,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from apps.bouts.enums import BoutStatus
-from apps.bouts.models import Bout
+from apps.bouts.models import Bout, BoutFighter
 from apps.events.models import Event
 from ingestion.cito.client import CitoError, QuotaExceededError
 from ingestion.cito.outcome_fallback import (
@@ -52,10 +52,12 @@ from ingestion.ufc_official.dto import (
     UfcOfficialContractError,
     UfcOfficialError,
     UfcOfficialEvent,
+    UfcOfficialFightGranular,
     is_durable_event_payload,
     parse_event,
 )
 from ingestion.ufc_official.event_sync import create_missing_events
+from ingestion.ufc_official.granular_sync import sync_event_granular
 from ingestion.ufc_official.promotion import load_official_event, promote_event_bouts
 
 logger = logging.getLogger(__name__)
@@ -490,6 +492,7 @@ class CatalogSyncReport:
     bouts_promoted: int
     bouts_cancelled: int
     events_failed: int
+    bouts_stats_filled: int = 0
 
 
 def sync_official_catalog(
@@ -498,6 +501,7 @@ def sync_official_catalog(
     client: UfcOfficialClient | None,
     cache: OfficialEventCache,
     today: date,
+    fetch_granular: Callable[[int], UfcOfficialFightGranular] | None = None,
 ) -> CatalogSyncReport:
     """Varre, carimba, cria o que falta, completa os cards e promove; **só a fonte oficial**.
 
@@ -514,14 +518,22 @@ def sync_official_catalog(
       engoli-lo faria todo evento falhar em silêncio a cada 6 horas.
 
     Quais eventos são revisitados: os da janela com ``ufc_event_id``, do recorte de 365 dias em
-    diante, que tenham luta agendada, card vazio, data nos últimos 21 dias ou futura. Os demais
-    estão resolvidos, e revisitá-los só leria o disco à toa.
+    diante, que tenham luta agendada, card vazio, luta realizada sem estatística, ou data nos
+    últimos 21 dias ou futura. Os demais estão resolvidos, e revisitá-los só leria o disco à toa.
+
+    **As estatísticas vêm junto** (2026-12-10, "as lutas estão sem os stats"): depois da promoção,
+    ``granular_sync.sync_event_granular`` preenche totais e round a round das lutas realizadas
+    incompletas -- uma consulta gratuita por luta incompleta, nenhuma num rerun. ``fetch_granular``
+    é injetável para teste; sem ele, usa o ``client``; sem os dois (modo offline), fica para a
+    próxima execução com rede.
     """
+    if fetch_granular is None and client is not None:
+        fetch_granular = client.fetch_fight_granular
     descoberta, scan = _discover(session, client=client, cache=cache)
     criacao = create_missing_events(session, scan, today=today, since=today - AUTO_SYNC_LOOKBACK)
     session.commit()
 
-    inseridas = promovidas = canceladas = falhas = 0
+    inseridas = promovidas = canceladas = falhas = com_stats = 0
     for evento in _events_to_sync(session, today=today):
         event_id, nome = evento.id, evento.name
         ufc_event_id = int(str(evento.ufc_event_id))
@@ -532,6 +544,11 @@ def sync_official_catalog(
                 oficial = _load_official_for_sync(ufc_event_id, cache=cache, client=client)
                 cartao = insert_missing_bouts(session, event_id, oficial)
                 promocao = promote_event_bouts(session, event_id, _already_loaded(oficial))
+                granular = (
+                    sync_event_granular(session, event_id, oficial, fetch_granular)
+                    if fetch_granular is not None
+                    else None
+                )
         except UfcOfficialContractError:
             raise
         except UfcOfficialError as exc:
@@ -548,6 +565,7 @@ def sync_official_catalog(
         inseridas += len(cartao.inserted)
         canceladas += len(cartao.cancelled)
         promovidas += len(promocao.promoted)
+        com_stats += 0 if granular is None else len(granular.bouts_filled)
 
     relatorio = CatalogSyncReport(
         mapped=descoberta.mapped,
@@ -558,6 +576,7 @@ def sync_official_catalog(
         bouts_promoted=promovidas,
         bouts_cancelled=canceladas,
         events_failed=falhas,
+        bouts_stats_filled=com_stats,
     )
     logger.info("Sincronização automática do catálogo oficial: %s (zero quota).", relatorio)
     return relatorio
@@ -584,12 +603,22 @@ def _events_to_sync(session: Session, *, today: date) -> list[Event]:
         .exists()
     )
     alguma = select(Bout.id).where(Bout.event_id == Event.id).exists()
+    sem_stats = (
+        select(Bout.id)
+        .join(BoutFighter, BoutFighter.bout_id == Bout.id)
+        .where(
+            Bout.event_id == Event.id,
+            Bout.status == BoutStatus.COMPLETED,
+            BoutFighter.sig_strikes_landed.is_(None),
+        )
+        .exists()
+    )
     statement = (
         select(Event)
         .where(
             Event.ufc_event_id.is_not(None),
             Event.date >= today - AUTO_SYNC_LOOKBACK,
-            agendadas | ~alguma | (Event.date >= today - _RECENT),
+            agendadas | ~alguma | sem_stats | (Event.date >= today - _RECENT),
         )
         .order_by(Event.date, Event.id)
     )

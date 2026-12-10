@@ -191,7 +191,7 @@ def promote_event_bouts(
 
     official = load_official()
     por_chave = fights_by_name_key(official)
-    ids_no_acervo = _ufc_ids_in_acervo(session, official)
+    ids_no_acervo = ufc_ids_in_acervo(session, official)
 
     # FASE 1 -- casar e traduzir TUDO. Nenhuma atribuição acontece neste laço (D-P7).
     traduzidas: list[_TranslatedBout] = []
@@ -199,7 +199,7 @@ def promote_event_bouts(
     nao_casadas: list[int] = []
     usadas: set[int] = set()
     for persistida in agendadas:
-        da_fonte = _match_fight(persistida, official, por_chave, ids_no_acervo)
+        da_fonte = match_persisted_fight(persistida, official, por_chave, ids_no_acervo)
         if da_fonte is None or da_fonte.fight_id in usadas:
             nao_casadas.append(persistida.bout_id)
             continue
@@ -290,7 +290,7 @@ def scheduled_bouts_by_name(session: Session, event_id: int) -> list[ScheduledBo
     return list(por_luta.values())
 
 
-def _ufc_ids_in_acervo(session: Session, official: UfcOfficialEvent) -> frozenset[str]:
+def ufc_ids_in_acervo(session: Session, official: UfcOfficialEvent) -> frozenset[str]:
     """Os ``ufc_fighter_id`` do card da fonte que já pertencem a algum lutador do acervo."""
     ids = {str(canto.fighter_id) for fight in official.fight_card for canto in fight.fighters}
     if not ids:
@@ -304,7 +304,7 @@ def _sobrenome(nome_normalizado: str) -> str:
     return partes[-1] if partes else ""
 
 
-def _match_fight(
+def match_persisted_fight(
     persistida: ScheduledBout,
     official: UfcOfficialEvent,
     por_chave: dict[frozenset[str], UfcOfficialFight],
@@ -342,7 +342,9 @@ def _match_fight(
         if str(adversario.fighter_id) in ids_no_acervo:
             return None
         sem_id = [nome for nome, fid in persistida.fighters_by_name.items() if fid != ids[ancora]]
-        if len(sem_id) == 1 and _sobrenome(sem_id[0]) == _sobrenome(_normalized_name(adversario)):
+        if len(sem_id) == 1 and _sobrenome(sem_id[0]) == _sobrenome(
+            normalized_source_name(adversario)
+        ):
             return fight
         return None
     return None
@@ -362,7 +364,7 @@ def fights_by_name_key(official: UfcOfficialEvent) -> dict[frozenset[str], UfcOf
     """
     por_chave: dict[frozenset[str], UfcOfficialFight] = {}
     for fight in official.fight_card:
-        chave = frozenset(_normalized_name(canto) for canto in fight.fighters)
+        chave = frozenset(normalized_source_name(canto) for canto in fight.fighters)
         if chave in por_chave:
             raise UfcOfficialOutcomeError(
                 f"O card do evento {official.event_id} da fonte oficial tem duas lutas com o "
@@ -373,22 +375,23 @@ def fights_by_name_key(official: UfcOfficialEvent) -> dict[frozenset[str], UfcOf
     return por_chave
 
 
-def _normalized_name(fighter: UfcOfficialFighter) -> str:
+def normalized_source_name(fighter: UfcOfficialFighter) -> str:
     """O nome normalizado de um canto da fonte -- a mesma chave que ``fighters`` guarda."""
     name = fighter.name
     return normalize_name(f"{name.first_name} {name.last_name}".strip())
 
 
-def _persisted_corners(persistida: ScheduledBout, da_fonte: UfcOfficialFight) -> dict[int, int]:
+def persisted_corners(persistida: ScheduledBout, da_fonte: UfcOfficialFight) -> dict[int, int]:
     """``{FighterId da fonte -> fighters.id persistido}`` para os cantos da luta casada.
 
-    Pelos mesmos sinais de ``_match_fight``: nome, depois ``ufc_fighter_id``, e por último o
-    único canto persistido que sobrou com o único canto da fonte que sobrou (o caso da âncora).
+    Pelos mesmos sinais de ``match_persisted_fight``: nome, depois ``ufc_fighter_id``, e por
+    último o único canto persistido que sobrou com o único canto da fonte que sobrou (o caso da
+    âncora).
     """
     mapa: dict[int, int] = {}
     restantes = dict(persistida.fighters_by_name)
     for canto in da_fonte.fighters:
-        nome = _normalized_name(canto)
+        nome = normalized_source_name(canto)
         por_id = persistida.fighters_by_ufc_id.get(str(canto.fighter_id))
         if nome in restantes:
             mapa[canto.fighter_id] = restantes.pop(nome)
@@ -417,7 +420,7 @@ def _persisted_winner_id(
     """
     if desfecho.winner_fighter_id is None:
         return None
-    vencedor = _persisted_corners(persistida, da_fonte).get(desfecho.winner_fighter_id)
+    vencedor = persisted_corners(persistida, da_fonte).get(desfecho.winner_fighter_id)
     if vencedor is None:
         raise UfcOfficialOutcomeError(
             f"O vencedor {desfecho.winner_fighter_id} da fonte oficial não está entre os cantos "

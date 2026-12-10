@@ -29,12 +29,13 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from apps.bouts.enums import BoutStatus
-from apps.bouts.models import Bout
+from apps.bouts.models import Bout, BoutFighter
 from apps.events import services
 from apps.events.models import Event
 from apps.events.services import sync_official_catalog
 from ingestion.ufc_official.cache import OfficialEventCache
 from ingestion.ufc_official.dto import UfcOfficialError
+from tests.ingestion.test_ufc_official_granular_sync import _granular
 
 _CATALOGO = Path(__file__).resolve().parents[3] / "tests" / "ingestion" / "fixtures"
 _CATALOGO = _CATALOGO / "ufc_official_catalog"
@@ -158,3 +159,78 @@ def test_o_passo_automatico_nunca_toca_a_cito() -> None:
     nomes = {no.id for no in ast.walk(arvore) if isinstance(no, ast.Name)}
     nomes |= {no.attr for no in ast.walk(arvore) if isinstance(no, ast.Attribute)}
     assert not {nome for nome in nomes if "cito" in nome.lower()}
+
+
+# --------------------------------------------------------------------------- #
+# As estatísticas vêm junto (2026-12-10: "as lutas estão sem os stats")
+# --------------------------------------------------------------------------- #
+#
+# Medido: do evento 808 em diante, 92 lutas realizadas sem box-score nem round a round. O
+# escritor do granular oficial existia só como CLI e nunca rodava depois da promoção.
+
+
+def _sem_stats(session: Session, event_id: int) -> int:
+    return int(
+        session.scalar(
+            select(func.count(func.distinct(Bout.id)))
+            .join(BoutFighter, BoutFighter.bout_id == Bout.id)
+            .where(
+                Bout.event_id == event_id,
+                Bout.status == BoutStatus.COMPLETED,
+                BoutFighter.sig_strikes_landed.is_(None),
+            )
+        )
+        or 0
+    )
+
+
+def test_lutas_promovidas_recebem_as_estatisticas_no_mesmo_passo(
+    db_session: Session, tmp_path: Path
+) -> None:
+    consultas: list[int] = []
+
+    def _fetch(fight_id: int):  # type: ignore[no-untyped-def]
+        consultas.append(fight_id)
+        return _granular(fight_id)
+
+    relatorio = sync_official_catalog(
+        db_session,
+        client=None,
+        cache=_cache(tmp_path),
+        today=_DEPOIS_DO_EVENTO,
+        fetch_granular=_fetch,
+    )
+
+    evento = _evento(db_session)
+    assert evento is not None
+    assert relatorio.bouts_stats_filled == relatorio.bouts_promoted > 0
+    assert _sem_stats(db_session, evento.id) == 0
+    assert len(consultas) == relatorio.bouts_promoted
+
+
+def test_evento_antigo_sem_estatisticas_e_revisitado(db_session: Session, tmp_path: Path) -> None:
+    """O 808 já tinha passado dos 21 dias e não tinha luta agendada: ficava fora para sempre."""
+    cache = _cache(tmp_path)
+    sync_official_catalog(db_session, client=None, cache=cache, today=_DEPOIS_DO_EVENTO)
+    evento = _evento(db_session)
+    assert evento is not None and _sem_stats(db_session, evento.id) > 0
+
+    relatorio = sync_official_catalog(
+        db_session,
+        client=None,
+        cache=cache,
+        today=_DATA + timedelta(days=60),
+        fetch_granular=_granular,
+    )
+
+    assert relatorio.bouts_stats_filled > 0
+    assert _sem_stats(db_session, evento.id) == 0
+
+
+def test_sem_fonte_de_granular_nada_e_buscado(db_session: Session, tmp_path: Path) -> None:
+    """Modo offline sem buscador: as estatísticas ficam para a próxima execução com rede."""
+    relatorio = sync_official_catalog(
+        db_session, client=None, cache=_cache(tmp_path), today=_DEPOIS_DO_EVENTO
+    )
+
+    assert relatorio.bouts_stats_filled == 0

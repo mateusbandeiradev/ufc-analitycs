@@ -22,6 +22,7 @@ function relatorio(
     bouts_promoted: 0,
     bouts_cancelled: 0,
     events_failed: 0,
+    bouts_stats_filled: 0,
     ...campos,
   };
 }
@@ -154,6 +155,7 @@ describe("discoverSyncSentence — o que o passo escreveu", () => {
     bouts_promoted: 0,
     bouts_cancelled: 0,
     events_failed: 0,
+    bouts_stats_filled: 0,
   };
 
   it("sem efeito nenhum, diz que nada mudou", () => {
@@ -173,6 +175,12 @@ describe("discoverSyncSentence — o que o passo escreveu", () => {
       }),
     ).toBe(
       "2 eventos criados. 26 lutas acrescentadas aos cards, 24 promovidas a realizadas e 1 cancelada por não ter acontecido no evento.",
+    );
+  });
+
+  it("conta as lutas que receberam estatísticas", () => {
+    expect(discoverSyncSentence({ ...base, bouts_stats_filled: 13 })).toBe(
+      "13 lutas receberam estatísticas.",
     );
   });
 
