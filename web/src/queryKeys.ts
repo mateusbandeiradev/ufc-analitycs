@@ -20,6 +20,11 @@ export const queryKeys = {
   // falha, porque a URL diz que funcionou.
   events: (params: { when: EventWhen; limit: number; offset: number }) =>
     ["events", params] as const,
+  // Raiz das LISTAS de evento: o `events(params)` de cada seção e o
+  // `latestEvent()`. A sincronização invalida as três de uma vez, porque
+  // promover luta muda a partição past/upcoming E qual é o último evento
+  // realizado da Home.
+  eventsRoot: () => ["events"] as const,
   latestEvent: () => ["events", "latest"] as const,
   event: (id: number) => ["event", id] as const,
   // Entrada SEPARADA da do detalhe do evento. `GET /predict/event/{id}` é uma
@@ -28,6 +33,10 @@ export const queryKeys = {
   // no cache.
   eventPrediction: (id: number) => ["event", id, "prediction"] as const,
   bout: (id: number) => ["bout", id] as const,
+  // Estado da sincronização automática do catálogo oficial (GET
+  // /catalog/sync-status). Fora da raiz `events` de propósito: invalidar as
+  // listas não deve refazer a pergunta "a última sincronização é antiga?".
+  catalogSyncStatus: () => ["catalog", "sync-status"] as const,
   headToHead: (a: number | null, b: number | null) =>
     ["head-to-head", a, b] as const,
   matchup: (a: number | null, b: number | null) => ["matchup", a, b] as const,

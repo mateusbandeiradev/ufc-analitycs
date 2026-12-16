@@ -63,6 +63,7 @@ from ingestion.ufc_official.dto import (
     UfcOfficialError,
     UfcOfficialFighter,
     is_absent_event_payload,
+    is_durable_event_payload,
     parse_event,
 )
 from mma_analytics.db import SessionLocal
@@ -323,7 +324,9 @@ def collect_anthropometry(
         assert event.ufc_event_id is not None  # noqa: S101
         ufc_event_id = int(event.ufc_event_id)
         payload, _ = cache.get_or_fetch(
-            ufc_event_id, lambda id_alvo: _fetch_payload(client, id_alvo)
+            ufc_event_id,
+            lambda id_alvo: _fetch_payload(client, id_alvo),
+            is_durable=is_durable_event_payload,
         )
         if payload is None:
             sem_payload.append((event.id, event.name))

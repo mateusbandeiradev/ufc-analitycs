@@ -184,7 +184,7 @@ describe("HomePage — tabela de próximos", () => {
     );
   });
 
-  it("marca a linha de próximo cuja data já passou", async () => {
+  it("declara o resultado não ingerido e oferece o botão na linha de data passada", async () => {
     renderHome();
 
     const proximos = await screen.findByRole("region", { name: /próximos/i });
@@ -193,8 +193,28 @@ describe("HomePage — tabela de próximos", () => {
     });
 
     expect(
-      within(linha).getByText(/aguardando sincronização/i),
+      within(linha).getByText(/resultado não ingerido/i),
     ).toBeInTheDocument();
+    expect(
+      within(linha).getByRole("button", { name: /sincronizar/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("oferece a varredura de catálogo acima da tabela de próximos", async () => {
+    // A seção de próximos da Home é a mesma `EventList` da rota `/events`, e é
+    // onde o humano vê o acervo sem identificador primeiro. O gatilho é por
+    // catálogo, então aparece uma vez por tela — não por linha.
+    renderHome();
+
+    const proximos = await screen.findByRole("region", { name: /próximos/i });
+    expect(
+      await within(proximos).findByRole("button", {
+        name: /sincronizar catálogo/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: /sincronizar catálogo/i }),
+    ).toHaveLength(1);
   });
 
   it("avisa de catálogo dessincronizado quando não há evento por vir", async () => {

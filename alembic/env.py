@@ -27,7 +27,15 @@ config = context.config
 config.set_main_option("sqlalchemy.url", settings.database_url)
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # ``disable_existing_loggers=False`` é load-bearing, e o default do Alembic (``True``) é
+    # hostil: o ``[loggers]`` do ``alembic.ini`` nomeia só ``root``, ``sqlalchemy`` e
+    # ``alembic``, então o default **desabilita** todo logger já criado -- inclusive os de
+    # ``apps.*`` e ``ingestion.*``, que nascem no import. Na suíte, ``tests/test_migrations.py``
+    # carrega este módulo e, a partir dali, todo ``caplog`` dos testes coletados depois (os de
+    # ``apps/**``, que vêm após ``tests/**``) capturaria **nada**: asserção de log viraria vácuo
+    # e asserção de ausência de log passaria sem provar coisa alguma. Desabilitar logger de
+    # terceiro não é trabalho de uma migration.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

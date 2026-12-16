@@ -138,6 +138,19 @@ describe("resolveResult", () => {
     ).toEqual({ kind: "scheduled" });
   });
 
+  it("classifica como cancelada pelo `status`, e não como empate", () => {
+    /*
+      Troca de adversário: a luta antiga nunca aconteceu e chega sem
+      `winner_id` e sem `method`, exatamente como o empate de método
+      desconhecido. Só o `status` as separa.
+    */
+    expect(
+      resolveResult(
+        bout({ status: "cancelled", winner_id: null, method: null }),
+      ),
+    ).toEqual({ kind: "cancelled" });
+  });
+
   it("não rotula 'agendada' a luta realizada de método desconhecido", () => {
     /*
       `method === null` é PROXY de luta agendada: coincide com a realidade do

@@ -120,16 +120,17 @@ NULIDADE_BOUTS = {
 
 
 def test_bouts_tem_status_nao_nulo_com_enum_nomeado() -> None:
-    """``bouts.status`` é NOT NULL, enum ``bout_status`` com ``completed``/``scheduled``.
+    """``bouts.status`` é NOT NULL, enum ``bout_status`` com os três estados da luta.
 
     O nome do tipo importa: é por ele que a migration cria e dropa o enum no Postgres, e é
-    ele que a Sprint 04 vai referenciar ao escrever luta agendada.
+    ele que a Sprint 04 vai referenciar ao escrever luta agendada. ``cancelled`` (troca de
+    adversário) entrou depois, pela migration ``d4b8e2c61f07``.
     """
     status = _tabela(TABELA_BOUTS).columns["status"]
     assert status.nullable is False
     assert isinstance(status.type, Enum)
     assert status.type.name == "bout_status"
-    assert set(status.type.enums) == {"completed", "scheduled"}
+    assert set(status.type.enums) == {"completed", "scheduled", "cancelled"}
 
 
 def test_bouts_method_passa_a_nullable() -> None:

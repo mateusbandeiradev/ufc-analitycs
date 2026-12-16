@@ -1,4 +1,8 @@
-"""Schemas Pydantic de saída do app de events.
+"""Schemas Pydantic do app de events: a leitura e os relatórios dos dois endpoints de escrita.
+
+``EventSyncReportOut`` e ``CatalogDiscoverReportOut`` são da SPEC 012 e **não** são leitura: são
+o que o clique de sincronização e a varredura de catálogo devolvem. Antes do M10 este módulo era
+só de saída de leitura.
 
 ``EventOut`` é o contrato de leitura reusado em list e detail (identidade do event
 + ``source``, RF-09). ``BoutCardOut`` é o resumo de uma luta no card do event --
@@ -20,11 +24,13 @@ rotula "calculado, não oficial".
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from apps.bouts.enums import BoutMethod, BoutStatus, Corner
+from apps.events.services import SOURCE_USED_DESCRIPTION, SourceUsed
 from apps.predictions.schemas import MatchupFighterOut
 
 
@@ -167,3 +173,57 @@ class EventDetailOut(EventOut):
     bouts: list[BoutCardOut]
     summary: EventSummaryOut | None  # None = sem luta realizada classificável, nunca zeros
     highlights: EventHighlightsOut | None  # None pelo mesmo critério de ``summary``
+
+
+class EventSyncReportOut(BaseModel):
+    """Relatório do que o clique de sincronização fez -- e do que custou (RF-03).
+
+    ``without_outcome`` é a **soma** de dois diagnósticos que o domínio mantém separados: luta
+    casada cujo desfecho a fonte ainda não publicou, e luta agendada que não existe no card da
+    fonte (grafia divergente ou card remontado). O contrato HTTP pede um número só; o log do
+    service continua nomeando cada causa.
+
+    ``source_used`` tem definição **única** em ``services.SOURCE_USED_DESCRIPTION``, publicada
+    como o ``description`` do campo. Não é parafraseada aqui de propósito: a paráfrase é o que
+    deixou o contrato publicado dizer uma coisa e o código fazer outra.
+    """
+
+    promoted: int  # lutas que viraram ``completed`` nesta execução
+    without_outcome: int  # "a fonte não tinha" + "não casou no card"
+    source_used: Annotated[SourceUsed, Field(description=SOURCE_USED_DESCRIPTION)]
+    quota_calls_spent: int  # chamadas à Cito; 0 no caminho da fonte oficial
+
+
+class CatalogDiscoverReportOut(BaseModel):
+    """Relatório da varredura de catálogo. **Sem quota** (D-05): a fonte oficial é gratuita.
+
+    ``mapped`` conta eventos que **ganharam** ``ufc_event_id`` nesta execução -- medido pelo
+    estado (pendentes antes menos pendentes depois), nunca pela narração do relatório de
+    cobertura, que conta "corroborado pela fonte" e num rerun devolveria o total inteiro de novo.
+    """
+
+    mapped: int  # eventos que ganharam ``ufc_event_id`` nesta execução
+    still_unmapped: int  # eventos da janela que seguem sem identificador
+    requests_spent: int  # requisições à fonte oficial; dezenas, sequenciais, sem paralelismo
+    # Desde 2026-12-10 o discover é o passo completo da sincronização automática (só a fonte
+    # oficial, zero quota): além de carimbar, cria o que falta, completa cards e promove.
+    events_created: int  # eventos do catálogo (últimos 365 dias em diante) criados agora
+    bouts_inserted: int  # lutas acrescentadas a cards incompletos
+    bouts_promoted: int  # lutas agendadas promovidas a realizadas
+    bouts_cancelled: int  # agendadas que não aconteceram: troca, riscada ou remarcada
+    events_failed: int  # eventos pulados por falha da origem; a próxima execução tenta de novo
+    bouts_stats_filled: int  # lutas realizadas que receberam box-score e round a round
+
+
+class CatalogSyncStatusOut(BaseModel):
+    """Estado da sincronização automática, que a SPA consulta para decidir se dispara.
+
+    ``last_finished_at`` é o fim da última execução **bem-sucedida**; ``None`` quando ainda não
+    houve uma neste processo.
+    """
+
+    running: bool
+    last_started_at: datetime | None
+    last_finished_at: datetime | None
+    last_error: str | None
+    interval_hours: float

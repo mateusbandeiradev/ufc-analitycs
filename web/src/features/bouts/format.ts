@@ -36,7 +36,8 @@ export type BoutResult =
   | { kind: "winner"; name: string }
   | { kind: "draw" }
   | { kind: "no_contest" }
-  | { kind: "scheduled" };
+  | { kind: "scheduled" }
+  | { kind: "cancelled" };
 
 /**
  * Deriva o resultado a partir do detalhe da luta. No contest tem método próprio;
@@ -53,6 +54,10 @@ export type BoutResult =
 export function resolveResult(bout: BoutDetailOut): BoutResult {
   if (bout.status === "scheduled") {
     return { kind: "scheduled" };
+  }
+  // Troca de adversário: chega sem vencedor e sem método, como o empate.
+  if (bout.status === "cancelled") {
+    return { kind: "cancelled" };
   }
   if (bout.method === "no_contest") {
     return { kind: "no_contest" };

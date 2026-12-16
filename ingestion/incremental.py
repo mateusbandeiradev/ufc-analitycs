@@ -1,10 +1,10 @@
 """Ingestão incremental pós-evento via Cito API (M1, Slices 01-03).
 
 Dado um evento novo do UFC, busca-o na Cito (``CitoClient``) e faz o **upsert
-idempotente** de ``events`` por chave natural, gravando ``source="cito"``. A chave de
-dedup é o nome **normalizado** (mesma ``normalize_name`` do seed M0) mais a ``date``:
-um evento já presente na base -- inclusive semeado do Kaggle com grafia divergente em
-caixa/acento/espaço -- **não** é duplicado, e a linha existente não é tocada (o
+idempotente** de ``events``, gravando ``source="cito"``. A chave é o ``cito_event_id``
+**exato** e, na ausência dele, o nome **normalizado** (mesma ``normalize_name`` do seed M0)
+mais a ``date``: um evento já presente na base -- inclusive semeado do Kaggle com grafia
+divergente em caixa/acento/espaço -- **não** é duplicado, e a linha existente não é tocada (o
 ``source`` original é preservado). Rodar de novo o mesmo evento é no-op.
 
 A slice 02 estende o orquestrador com a **entity resolution cross-source** dos lutadores:
@@ -38,9 +38,13 @@ fino: abre a sessão real, chama ``run_incremental`` e **commita** (mesmo desenh
 ``ingestion/seed.py::main``). O modo fixture do cliente permite a execução de demonstração sem
 consumir a quota do free tier.
 
-Decisão em aberto #2 da SPEC resolvida pelo default: chave por nome normalizado + data,
-**sem tocar o schema** (sem ``cito_event_id``, sem migration nesta slice). A unique
-``uq_event_name_date`` do M0 permanece como rede de segurança no banco.
+Decisão em aberto #2 da SPEC resolvida pelo default **no M1**: chave por nome normalizado +
+data, sem tocar o schema. A coluna ``events.cito_event_id`` chegou depois (M6, Sprint 007-03,
+resolvida contra o catálogo real da Cito), e desde a SPEC 012 **este** upsert a consulta
+primeiro -- o identificador estava no DTO (``CitoEvent.event_id``) e não era usado, defeito
+latente que o realinhamento do nome do evento revelou: a chave por nome não absorve pontuação
+nem sufixo de confronto, e não achar a linha custa duplicata do evento **e de todas as lutas
+dele**. A unique ``uq_event_name_date`` do M0 permanece como rede de segurança no banco.
 """
 
 from __future__ import annotations
@@ -147,12 +151,39 @@ def is_known_method_token(token: str) -> bool:
 
 
 def upsert_event(session: Session, event: CitoEvent) -> int:
-    """Upsert idempotente de ``events`` por chave natural ``(normalize_name(name), date)``.
+    """Upsert idempotente de ``events``: ``cito_event_id`` exato e, na ausência, nome + data.
 
-    Grava ``source="cito"`` na linha nova. Retorna quantos eventos foram inseridos nesta
-    execução (0 ou 1). Se um evento com a mesma chave normalizada já existe (ex.: semeado
-    do Kaggle com grafia divergente), nada é inserido e a linha existente **não** é tocada.
+    Grava ``source="cito"`` e o ``cito_event_id`` na linha nova. Retorna quantos eventos foram
+    inseridos nesta execução (0 ou 1). Se o evento já existe por qualquer das duas chaves (ex.:
+    semeado do Kaggle com grafia divergente), nada é inserido e a linha existente **não** é
+    tocada.
+
+    Por que o identificador vem **antes** do nome
+    ----------------------------------------------
+    ``CitoEvent.event_id`` é o mesmo identificador que ``events.cito_event_id`` guarda
+    (conferido em 2026-10-16 contra 160 eventos reais: o ``id`` do bloco de evento do endpoint
+    de stats e o ``id`` do item de catálogo nunca divergiram), e é exato -- é o que um rerun
+    encontra, a mesma ordem que ``cito.sync_scheduled.upsert_scheduled_event`` já segue.
+
+    A chave por nome **não** basta sozinha, e isso é medição, não precaução: ``normalize_name``
+    neutraliza caixa, espaço e acento, mas **preserva pontuação**, então o mesmo evento grafado
+    ``'... vs Reyes'`` e ``'... vs. Reyes'`` tem duas chaves distintas -- e sufixo de confronto
+    (``'UFC 320'`` contra ``'UFC 320: Ankalaev vs. Pereira 2'``) divergiria de qualquer jeito. O
+    custo de não achar é duplicata de evento **e de todas as lutas dele**, porque ``upsert_bout``
+    chaveia em ``(event_id, par não-ordenado)`` e um ``event_id`` novo parte de índice vazio.
     """
+    by_id = session.scalars(
+        select(Event).where(Event.cito_event_id == event.event_id)
+    ).one_or_none()
+    if by_id is not None:
+        logger.info(
+            "Evento %r (%s) já presente pelo cito_event_id %r; upsert é no-op",
+            event.name,
+            event.date,
+            event.event_id,
+        )
+        return 0
+
     existing_keys: set[tuple[str, date]] = {
         (normalize_name(name), event_date)
         for name, event_date in session.execute(select(Event.name, Event.date))
@@ -163,7 +194,15 @@ def upsert_event(session: Session, event: CitoEvent) -> int:
         logger.info("Evento %r (%s) já presente; upsert é no-op", event.name, event.date)
         return 0
 
-    session.add(Event(name=event.name, date=event.date, location=None, source=SOURCE))
+    session.add(
+        Event(
+            name=event.name,
+            date=event.date,
+            location=None,
+            cito_event_id=event.event_id,
+            source=SOURCE,
+        )
+    )
     session.flush()
     logger.info("Evento %r (%s) inserido com source=%s", event.name, event.date, SOURCE)
     return 1
@@ -468,11 +507,17 @@ def upsert_bout_fighters(
 
 
 def _resolve_event_db_id(session: Session, event: CitoEvent) -> int:
-    """Resolve o id persistido do evento pela chave natural ``(normalize_name(name), date)``.
+    """Resolve o id persistido do evento: ``cito_event_id`` exato e, na ausência, nome + data.
 
-    Chamado após ``upsert_event`` garantir que o evento existe; casa contra a mesma chave
-    normalizada usada no upsert (tolera grafia divergente de um evento semeado do Kaggle).
+    Chamado após ``upsert_event`` garantir que o evento existe, e casa pelas **mesmas chaves, na
+    mesma ordem** que ele. As duas têm de concordar: se o upsert reencontra a linha pelo
+    identificador e a resolução só souber procurar por nome, ela levanta logo depois de o upsert
+    ter acertado -- e o caminho inteiro morre num evento que está, sim, persistido.
     """
+    by_id = session.scalar(select(Event.id).where(Event.cito_event_id == event.event_id))
+    if by_id is not None:
+        return by_id
+
     index: dict[tuple[str, date], int] = {
         (normalize_name(name), event_date): event_id
         for event_id, name, event_date in session.execute(select(Event.id, Event.name, Event.date))

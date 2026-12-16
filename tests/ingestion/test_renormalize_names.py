@@ -37,6 +37,7 @@ from apps.predictions.models import BoutPrediction
 from ingestion import renormalize_names
 from ingestion.renormalize_names import (
     FighterMergeError,
+    MergeReason,
     NewCollisionError,
     PersistedName,
     apply_renormalization,
@@ -598,3 +599,175 @@ def test_cli_mesclar_aborta_com_codigo_1_quando_a_mesclagem_e_recusada(
     assert excinfo.value.code == 1
     db_session.flush()
     assert db_session.get(Fighter, 9002) is not None
+
+
+# --- Mesclagem por ALIAS DE EXIBIÇÃO (M10, SPEC 012) ------------------------------------
+#
+# A segunda razão de mesclagem, e o motivo de ela existir: os quatro pares medidos em
+# 2026-10-16 **não** compartilham a chave normalizada, então a razão original
+# (``RENORMALIZED_KEY``) os recusa -- corretamente, porque ali a prova de identidade é a chave
+# em comum. Aqui a prova é ``is_display_alias``, e com ela muda também **qual grafia sobrevive**:
+# na renormalização a duplicata traz o nome melhor ('Jan Błachowicz' com a letra atômica); no
+# alias de exibição a duplicata traz o nome PIOR ('Michael Venom Page' tem o apelido infixado no
+# nome de exibição), e é a do sobrevivente que fica. As duas coisas andam juntas, e é por isso
+# que são **uma** razão e não dois parâmetros.
+
+
+def _fighter_cito(
+    session: Session, fighter_id: int, name: str, key: str, dob: date | None = None
+) -> Fighter:
+    """Semeia a linha da Cito -- a duplicata do caso real, sem DOB e sem id externo."""
+    fighter = Fighter(
+        id=fighter_id,
+        name=name,
+        name_normalized=key,
+        nickname=None,
+        date_of_birth=dob,
+        wins=0,
+        losses=0,
+        draws=0,
+        source="cito",
+    )
+    session.add(fighter)
+    session.flush()
+    return fighter
+
+
+def test_merge_por_alias_aceita_chave_divergente(db_session: Session) -> None:
+    """'michael venom page' e 'michael page' são chaves distintas -- e a mesma pessoa."""
+    alvo = _fighter(db_session, 9001, "Michael Page", "michael page", _DOB_A)
+    dup = _fighter_cito(db_session, 9002, "Michael Venom Page", "michael venom page")
+
+    resultado = merge_fighters(
+        db_session, duplicate_id=dup.id, target_id=alvo.id, reason=MergeReason.DISPLAY_ALIAS
+    )
+
+    db_session.flush()
+    assert resultado.applied
+    assert db_session.get(Fighter, 9002) is None
+
+
+def test_merge_por_alias_mantem_a_grafia_do_sobrevivente(db_session: Session) -> None:
+    """O nome de exibição da Cito é o PIOR dos dois: 'Michael Page' continua valendo."""
+    alvo = _fighter(db_session, 9001, "Michael Page", "michael page", _DOB_A)
+    dup = _fighter_cito(db_session, 9002, "Michael Venom Page", "michael venom page")
+
+    resultado = merge_fighters(
+        db_session, duplicate_id=dup.id, target_id=alvo.id, reason=MergeReason.DISPLAY_ALIAS
+    )
+
+    db_session.flush()
+    assert (alvo.name, alvo.name_normalized) == ("Michael Page", "michael page")
+    assert resultado.adopted_name == "Michael Page"
+
+
+def test_merge_por_alias_recusa_nomes_que_nao_sao_alias(db_session: Session) -> None:
+    """A razão não é passe livre: sem prova de alias, nada é escrito."""
+    alvo = _fighter(db_session, 9001, "Melissa Amaya", "melissa amaya", _DOB_A)
+    outra = _fighter_cito(db_session, 9002, "Valesca Machado", "valesca machado")
+
+    with pytest.raises(FighterMergeError):
+        merge_fighters(
+            db_session, duplicate_id=outra.id, target_id=alvo.id, reason=MergeReason.DISPLAY_ALIAS
+        )
+
+    db_session.flush()
+    assert db_session.get(Fighter, 9002) is not None
+
+
+def test_merge_recusa_datas_de_nascimento_conhecidas_e_distintas(db_session: Session) -> None:
+    """DOBs conhecidas e diferentes dizem que são DUAS pessoas -- o desempate do CLAUDE.md.
+
+    Vale nas duas razões: é a guarda que impede a mesclagem de transformar homônimo real em
+    uma linha só.
+    """
+    alvo = _fighter(db_session, 9001, "Michael Page", "michael page", _DOB_A)
+    dup = _fighter_cito(db_session, 9002, "Michael Venom Page", "michael venom page", _DOB_B)
+
+    with pytest.raises(FighterMergeError) as excinfo:
+        merge_fighters(
+            db_session, duplicate_id=dup.id, target_id=alvo.id, reason=MergeReason.DISPLAY_ALIAS
+        )
+
+    db_session.flush()
+    assert db_session.get(Fighter, 9002) is not None
+    assert str(_DOB_B) in str(excinfo.value)
+
+
+def test_merge_aceita_datas_de_nascimento_iguais(db_session: Session) -> None:
+    """O caso real 1420/2643: DOBs conhecidas e IGUAIS confirmam a identidade."""
+    alvo = _fighter(db_session, 9001, "Jose Medina", "jose medina", _DOB_A)
+    dup = _fighter_cito(db_session, 9002, "Jose Daniel Medina", "jose daniel medina", _DOB_A)
+
+    resultado = merge_fighters(
+        db_session, duplicate_id=dup.id, target_id=alvo.id, reason=MergeReason.DISPLAY_ALIAS
+    )
+
+    assert resultado.applied
+
+
+def test_merge_recusa_identificador_externo_divergente(db_session: Session) -> None:
+    """Dois ``ufc_fighter_id`` distintos são duas pessoas na fonte oficial: recusa."""
+    alvo = _fighter(db_session, 9001, "Michael Page", "michael page", None)
+    alvo.ufc_fighter_id = "2418"
+    dup = _fighter_cito(db_session, 9002, "Michael Venom Page", "michael venom page")
+    dup.ufc_fighter_id = "9999"
+    db_session.flush()
+
+    with pytest.raises(FighterMergeError) as excinfo:
+        merge_fighters(
+            db_session, duplicate_id=dup.id, target_id=alvo.id, reason=MergeReason.DISPLAY_ALIAS
+        )
+
+    db_session.flush()
+    assert db_session.get(Fighter, 9002) is not None
+    assert "9999" in str(excinfo.value)
+
+
+def test_merge_transfere_identificador_externo_ausente_no_sobrevivente(
+    db_session: Session,
+) -> None:
+    """O caso real 2643 -> 1420: perder o ``ufc_fighter_id`` reabriria o defeito.
+
+    Sem ele, o próximo card oficial que publicar 'Jose Daniel Medina' não casa com
+    'jose medina' por nome e cria a duplicata de novo -- ``ufc_fighter_id`` é a chave
+    **preferencial** de ``match_fighter_id``, e é o que torna a mesclagem definitiva.
+    """
+    alvo = _fighter(db_session, 9001, "Jose Medina", "jose medina", _DOB_A)
+    dup = _fighter_cito(db_session, 9002, "Jose Daniel Medina", "jose daniel medina", _DOB_A)
+    dup.ufc_fighter_id = "4105"
+    dup.ufc_mma_id = "176287"
+    db_session.flush()
+
+    resultado = merge_fighters(
+        db_session, duplicate_id=dup.id, target_id=alvo.id, reason=MergeReason.DISPLAY_ALIAS
+    )
+
+    db_session.flush()
+    assert (alvo.ufc_fighter_id, alvo.ufc_mma_id) == ("4105", "176287")
+    assert "ufc_fighter_id" in resultado.filled_columns
+
+
+def test_merge_nao_sobrescreve_coluna_ja_preenchida_do_sobrevivente(
+    db_session: Session,
+) -> None:
+    """Atributo divergente não é conflito de identidade: o valor do sobrevivente fica.
+
+    O caso real tem ``reach_cm`` 188 (sobrevivente) contra 189 (duplicata). Escolher o do
+    sobrevivente é a mesma política de ``source``: a linha que fica é a autoridade dela.
+    """
+    alvo = _fighter(db_session, 9001, "Jose Medina", "jose medina", _DOB_A)
+    alvo.reach_cm = 188
+    dup = _fighter_cito(db_session, 9002, "Jose Daniel Medina", "jose daniel medina", _DOB_A)
+    dup.reach_cm = 189
+    dup.headshot_url = "https://ufc.com/medina.png"
+    db_session.flush()
+
+    resultado = merge_fighters(
+        db_session, duplicate_id=dup.id, target_id=alvo.id, reason=MergeReason.DISPLAY_ALIAS
+    )
+
+    db_session.flush()
+    assert alvo.reach_cm == 188
+    assert alvo.headshot_url == "https://ufc.com/medina.png"
+    assert "reach_cm" not in resultado.filled_columns

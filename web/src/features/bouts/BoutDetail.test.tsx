@@ -372,3 +372,37 @@ describe("BoutDetail — luta agendada sem contexto e sem os dois cantos", () =>
     ).toHaveAttribute("href", "/fighters/900");
   });
 });
+
+/*
+  `/bouts/:id` de luta cancelada por troca de adversário. O card do evento já
+  não a lista, mas a rota segue alcançável por link antigo (ou pelo histórico de
+  predições), e ela não pode cair no ramo de luta realizada: sem vencedor e sem
+  método, ele a rotularia "Empate".
+*/
+describe("BoutDetail — luta cancelada", () => {
+  it("avisa que a luta foi cancelada, no lugar do resultado", async () => {
+    renderBoutPage(9009);
+
+    expect(await screen.findByText(/luta foi cancelada/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("group", { name: /resultado da luta/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/empate/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/ainda não aconteceu/i)).not.toBeInTheDocument();
+  });
+
+  it("mostra o confronto que não aconteceu, sem box-score nem palpite", async () => {
+    renderBoutPage(9009);
+
+    await screen.findByText(/luta foi cancelada/i);
+
+    expect(
+      screen.getByRole("link", { name: /jamey-lyn horth/i }),
+    ).toHaveAttribute("href", "/fighters/2193");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    // Palpite de uma luta que não vai acontecer não responde pergunta nenhuma.
+    expect(
+      screen.queryByRole("link", { name: /palpite do modelo/i }),
+    ).not.toBeInTheDocument();
+  });
+});

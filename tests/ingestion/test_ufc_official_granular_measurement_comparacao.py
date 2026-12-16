@@ -160,6 +160,21 @@ def _client_da_captura() -> UfcOfficialClient:
 
     O evento 1271 não tem captura versionada (são 13 lutas), então o card servido é o da luta
     12204 sozinha -- o suficiente para provar o caminho ponta a ponta sem inventar payload.
+
+    O ``Result`` deste card não é inventado: são os valores da própria captura versionada
+    ``fight_live_12204.json``. Ele passou a ser obrigatório na SPEC 012 (objeto estrutural,
+    medido presente em 75 de 75 lutas das capturas), e repeti-lo aqui com o valor real mantém
+    o card coerente com o contrato em vez de enfraquecer o contrato para acomodar o card.
+
+    O ``FightOrder`` segue a mesma regra: valor **1** é o da própria captura (a Imavov x Borralho
+    é a luta principal). Ele passou a ser estrutural na correção da SPEC 012, medido presente,
+    não-nulo e inteiro em 11.860 de 11.860 lutas dos 1.347 payloads do cache.
+
+    ``Location`` também: são os valores **reais** do evento 1271 (``Accor Arena``, Paris), e ele
+    passou a ser estrutural quando a criação de evento pelo catálogo oficial precisou dele para
+    não nascer com ``events.location`` nula -- medido presente em 1.347 de 1.347 payloads.
+    Completar o card com o valor real mantém a fixture coerente com o contrato, em vez de
+    enfraquecer o contrato para acomodar a fixture.
     """
     card = {
         "LiveEventDetail": {
@@ -169,7 +184,26 @@ def _client_da_captura() -> UfcOfficialClient:
             "TimeZone": "GMT+02:00",
             "Status": "Final",
             "Organization": {"OrganizationId": 1, "Name": "Ultimate Fighting Championship"},
-            "FightCard": [{"FightId": _FIGHT_ID, "Fighters": []}],
+            "Location": {
+                "City": "Paris",
+                "State": "Ile-de-France",
+                "Country": "France",
+                "TriCode": "FRA",
+                "VenueId": 331,
+                "Venue": "Accor Arena",
+            },
+            "FightCard": [
+                {
+                    "FightId": _FIGHT_ID,
+                    "FightOrder": 1,
+                    "Fighters": [],
+                    "Result": {
+                        "Method": "Decision - Unanimous",
+                        "EndingRound": 5,
+                        "EndingTime": "5:00",
+                    },
+                }
+            ],
         }
     }
 

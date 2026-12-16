@@ -269,18 +269,34 @@ def test_evento_de_outra_promocao_sem_fuso_nao_derruba_a_varredura(tmp_path: Pat
     assert scan.discarded_other_promotions == 1
 
 
-def test_evento_do_ufc_sem_fuso_e_contado_e_nomeado_sem_derrubar_a_varredura(
+def test_evento_do_ufc_sem_fuso_entra_no_catalogo_com_a_data_utc(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Evento do UFC sem ``TimeZone`` não entra no catálogo, mas é **nomeado** -- e o run segue.
+    """Evento do UFC sem ``TimeZone`` **degrada para a data UTC** em vez de ser descartado.
 
-    Medido em 1.067 payloads da fonte (2026-09-01): exatamente um evento do UFC vem sem fuso --
-    o id 1069, ``UFC 271: Adesanya vs. Whittaker 2`` --, além de quatro de outras promoções. É
-    raro, mas é real, e derrubar a varredura inteira por causa dele seria pior do que pulá-lo.
+    Esta política é o **inverso** da que esta sprint encontrou, e a inversão é deliberada. A
+    versão anterior descartava o evento e justificava assim: *"a mesma data decide a janela da
+    RF-03, e um dia de erro perto de 2010-03-21 arrastaria para dentro da janela um evento que
+    deve ficar fora"*. **Essa razão não vale neste caminho**, e foi verificada no código: a
+    janela da RF-03 é decidida por ``select_window_events`` sobre ``events.date`` -- o lado
+    **persistido** --, e o próprio docstring dela se declara "guarda única da janela". A
+    ``local_date`` do item de catálogo é consumida num lugar só,
+    ``matching.official_event_candidates``, e lá ela decide **candidatura**, não janela. Um
+    evento persistido fora da janela nunca chega a ser considerado, então nada pode ser
+    arrastado para dentro dela.
 
-    A data **não** é adivinhada a partir da UTC, nem com a tolerância de +/-1 dia do casamento
-    para amortecer: a mesma data decide a janela da RF-03, e um dia de erro perto de 2010-03-21
-    arrastaria para dentro da janela um evento que deve ficar fora.
+    O que torna a degradação segura são duas coisas, nenhuma delas o palpite:
+
+    1. ``matching._EVENT_DATE_TOLERANCE`` é ``±1 dia`` e o erro máximo entre data UTC e data
+       local do mesmo instante é **exatamente um dia** (fusos vão de -12:00 a +14:00). O item
+       degradado nunca cai fora da janela **por causa da degradação**.
+    2. Candidatura não é casamento: o tier de nome ou o de roster (``>= 4`` lutadores em comum)
+       tem de corroborar, e candidato único sem corroboração é recusado de propósito (a
+       divergência deliberada em relação à política da Cito). **É a corroboração que protege**,
+       não a tolerância.
+
+    Medido nos 1.347 payloads do cache em 2026-10-16: oito eventos sem fuso, **quatro do UFC**
+    (ids 1069, 1171, 1287 e 1348) -- a contagem antiga de "um" era de uma varredura mais curta.
     """
     for event_id in (1069, 1124):
         shutil.copy(_FIXTURES / f"event_live_{event_id}.json", tmp_path)
@@ -288,31 +304,104 @@ def test_evento_do_ufc_sem_fuso_e_contado_e_nomeado_sem_derrubar_a_varredura(
     with caplog.at_level(logging.WARNING, logger="ingestion.ufc_official.discovery"):
         scan = discover_official_catalog(None, OfficialEventCache(tmp_path))
 
-    assert {item.event_id for item in scan.items} == {"1124"}
-    assert scan.undatable == ((1069, "UFC 271: Adesanya vs. Whittaker 2"),)
+    assert {item.event_id for item in scan.items} == {"1124", "1069"}
+    degradado = next(item for item in scan.items if item.event_id == "1069")
+    # ``StartTime`` é ``2022-02-12T23:00Z``: a data UTC, assumida porque a fonte não dá o fuso.
+    assert degradado.local_date == date(2022, 2, 12)
+    assert degradado.local_date_from_utc is True
+    # O item normal não é marcado -- a degradação é exceção, nunca o default.
+    assert next(item for item in scan.items if item.event_id == "1124").local_date_from_utc is False
+    assert scan.utc_dated == ((1069, "UFC 271: Adesanya vs. Whittaker 2"),)
     assert "UFC 271: Adesanya vs. Whittaker 2" in caplog.text
 
 
-def test_evento_sem_fuso_aparece_no_relatorio_final(db_session: Session) -> None:
-    """O relatório de cobertura carrega os eventos sem fuso -- senão o motivo se perde.
+def test_evento_casado_por_data_utc_aparece_nomeado_e_separado_no_relatorio(
+    db_session: Session,
+) -> None:
+    """O casamento por data degradada é **visível**, nunca misturado aos casados normalmente.
 
-    Sem isso, o evento persistido correspondente apareceria como "não casado" (ausência na
-    fonte), que é o diagnóstico errado: a fonte tem o evento, só não tem a data dele.
+    Degradar em silêncio trocaria um defeito ruidoso (o descarte, que gritava no log nomeando o
+    evento) por um calado -- a linhagem que esta sessão passou inteira consertando. O evento
+    aparece em ``matched_with_utc_date``, nomeado um a um, como já acontece com o tier de roster,
+    que é o outro caminho de confiança menor.
+
+    ``utc_dated`` continua existindo e **muda de significado**: era "ficou fora do catálogo",
+    passa a ser "entrou no catálogo com a data UTC". Os dois conjuntos respondem perguntas
+    diferentes -- o da varredura é sobre a **fonte** (quais eventos ela não sabe datar), o do
+    relatório é sobre **nós** (quais dos nossos casaram assim).
     """
-    _semeia(db_session, "UFC 271: Adesanya vs. Whittaker 2", date(2022, 2, 12))
-    scan = CatalogScan(
-        items=(),
-        fetched=0,
-        cache_hits=1,
-        misses=0,
-        highest_id=1069,
-        discarded_other_promotions=0,
-        undatable=((1069, "UFC 271: Adesanya vs. Whittaker 2"),),
+    evento = _semeia(db_session, "UFC 271: Adesanya vs. Whittaker 2", date(2022, 2, 12))
+    item = OfficialCatalogItem(
+        event_id="1069",
+        name="UFC 271: Adesanya vs. Whittaker 2",
+        local_date=date(2022, 2, 12),
+        fighter_names=frozenset(),
+        local_date_from_utc=True,
     )
 
-    relatorio = map_official_event_ids(db_session, scan)
+    relatorio = map_official_event_ids(
+        db_session, _scan_com_utc_dated(item, utc_dated=((1069, item.name),))
+    )
 
-    assert relatorio.undatable == ((1069, "UFC 271: Adesanya vs. Whittaker 2"),)
+    assert evento.ufc_event_id == "1069"
+    assert relatorio.matched_with_utc_date == ((evento.id, evento.name),)
+    assert relatorio.utc_dated == ((1069, "UFC 271: Adesanya vs. Whittaker 2"),)
+    # Casou pelo tier de NOME: a degradação é da data, não do critério de corroboração.
+    assert relatorio.matched_by_name == 1
+
+
+def test_data_degradada_consome_a_tolerancia_mas_nao_a_estoura(db_session: Session) -> None:
+    """O limite da degradação, declarado: ``±1 dia`` absorve, ``2 dias`` não -- e nem deveria.
+
+    Se a data persistida e a data local verdadeira já divergem um dia (a "divergência residual
+    entre as fontes" que a tolerância existe para absorver), a degradação soma o seu e o total
+    pode chegar a dois -- aí o evento **segue** sem casar. É limite real, e a degradação nunca é
+    **pior** que o descarte de hoje, que nunca casa; ela só pode deixar de recuperar.
+
+    Medido nos três eventos reais em 2026-10-16: a data UTC **coincide** com a persistida nos
+    três (diferença zero), porque são cards de tarde/noite nas Américas cujo instante UTC cai no
+    mesmo dia. O limite é teórico hoje.
+    """
+    item = OfficialCatalogItem(
+        event_id="1069",
+        name="UFC 271: Adesanya vs. Whittaker 2",
+        local_date=date(2022, 2, 12),
+        fighter_names=frozenset(),
+        local_date_from_utc=True,
+    )
+    um_dia = _semeia(db_session, "UFC 271: Adesanya vs. Whittaker 2", date(2022, 2, 13))
+    dois_dias = _semeia(db_session, "UFC 271: Adesanya vs. Whittaker 2", date(2022, 2, 14))
+
+    relatorio = map_official_event_ids(db_session, _scan(item))
+
+    assert um_dia.ufc_event_id == "1069"
+    assert dois_dias.ufc_event_id is None
+    assert (dois_dias.id, dois_dias.name) in relatorio.unmatched
+
+
+def test_local_date_do_dto_continua_levantando_sem_fuso(tmp_path: Path) -> None:
+    """A degradação mora na **descoberta**, não no DTO -- e esta é a guarda da fronteira.
+
+    ``UfcOfficialEvent.local_date`` segue levantando sem ``TimeZone`` (fixado também por
+    ``test_ufc_official_contract_real_payload``). A razão de não degradar lá: o DTO é a borda
+    tipada e o seu trabalho é dizer **o que a fonte diz** -- e para estes eventos ela diz "não
+    sei o fuso". Fazer a propriedade devolver uma data que a fonte não publica seria fabricar
+    fato na borda, contra a invariante do pacote ("ausência permanece ausente, nunca
+    sentinela").
+
+    E a degradação só é **aceitável** por causa da janela de ±1 dia e da corroboração
+    obrigatória, que existem no caminho do casamento e em nenhum outro lugar. Degradar no DTO
+    exportaria para todo consumidor futuro uma garantia que só um consumidor oferece -- hoje
+    ``local_date`` tem exatamente **um** (``discovery``), e é justamente o que tem as duas.
+    """
+    shutil.copy(_FIXTURES / "event_live_1069.json", tmp_path)
+    bruto = json.loads((tmp_path / "event_live_1069.json").read_text(encoding="utf-8"))
+
+    evento = parse_event(bruto, event_id=1069)
+
+    assert evento.time_zone is None
+    with pytest.raises(Exception, match="TimeZone"):
+        _ = evento.local_date
 
 
 # --------------------------------------------------------------------------- #
@@ -380,6 +469,13 @@ def _semeia_luta(session: Session, evento: Event, vermelho: str, azul: str) -> B
 
 def _scan(*itens: OfficialCatalogItem) -> CatalogScan:
     """``CatalogScan`` montado à mão: o mapeamento não precisa saber de onde os itens vieram."""
+    return _scan_com_utc_dated(*itens)
+
+
+def _scan_com_utc_dated(
+    *itens: OfficialCatalogItem, utc_dated: tuple[tuple[int, str], ...] = ()
+) -> CatalogScan:
+    """O mesmo, com os eventos que a **fonte** não soube datar e que entraram pela data UTC."""
     return CatalogScan(
         items=itens,
         fetched=0,
@@ -387,7 +483,7 @@ def _scan(*itens: OfficialCatalogItem) -> CatalogScan:
         misses=0,
         highest_id=max((int(item.event_id) for item in itens), default=0),
         discarded_other_promotions=0,
-        undatable=(),
+        utc_dated=utc_dated,
     )
 
 

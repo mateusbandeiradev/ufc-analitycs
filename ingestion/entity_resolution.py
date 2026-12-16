@@ -338,3 +338,81 @@ def match_fighter_id_by_age(
         return None
     logger.info("Desempate por idade de %r resolvido ao id %d", name, matches[0].id)
     return matches[0].id
+
+
+# --- Desvio de nome de EXIBIÇÃO (M10, SPEC 012) ----------------------------------------
+#
+# ``normalize_name`` reconcilia caixa, acento, letra atômica, espaço e sufixo de linhagem --
+# e nada mais, porque nada mais é desvio de **grafia**. Os dois desvios abaixo são de
+# **exibição**: a fonte publica um nome que descreve a mesma pessoa com conteúdo diferente,
+# e nenhuma normalização de caractere os reconcilia.
+#
+# Medidos em 2026-10-16 sobre os 2.778 lutadores persistidos -- cinco pares do mesmo lutador
+# em duas linhas, e **só** estes dois mecanismos:
+#
+# - **token extra infixado**: a Cito publica o apelido ou o nome do meio no nome de exibição
+#   ('Michael **Venom** Page' x 'Michael Page'; 'Jose **Miguel** Delgado' x 'Jose Delgado';
+#   'Jose **Daniel** Medina' x 'Jose Medina'; 'Ilimbek Akylbek **Uulu**' x 'Ilimbek Akylbek').
+#   Não é prefixo nem sufixo, então a remoção de sufixo de linhagem não o alcança;
+# - **apóstrofo curvo**: ``normalize_name`` **preserva** o ``'`` reto (ele é ASCII) e **apaga**
+#   o ``’`` curvo (o NFKD não o decompõe, e o ``encode("ascii", "ignore")`` o come) -- duas
+#   chaves, 'lone'er kavanagh' e 'loneer kavanagh', para o mesmo nome.
+#
+# Por que o remédio NÃO é alargar ``normalize_name``
+# --------------------------------------------------
+# O apóstrofo, isolado, seria candidato legítimo (é a família de ``_ATOMIC_LETTERS``, com o
+# ``’`` de fora) -- mas alargar a função muda a chave de linhas **já persistidas e indexadas**,
+# que é precisamente o reparo que ``ingestion.renormalize_names`` existe para fazer, e exige
+# medir a colisão nova antes. O token extra, esse, nunca poderia entrar ali: apagar um token do
+# meio colapsaria homônimos reais ('Bruno Silva' e um hipotético 'Bruno X Silva' deixariam de
+# ser distinguíveis), e ``normalize_name`` é usada por todo o casamento do projeto.
+#
+# Daí um predicado SEPARADO, consultado por quem decide **mesclar** (operação sob autorização
+# humana, uma linha de cada vez) e nunca pela ingestão, que continua criando lutador novo
+# quando a chave não casa. Alargar a chave de dedup do caminho automático é decisão do humano.
+
+# O ``’`` (U+2019) e os seus parentes tipográficos, canonizados ao ``'`` ASCII que a fonte
+# oficial publica. Tabela local, e não em ``_ATOMIC_LETTERS``: entrar lá mudaria a chave
+# persistida de quem já está no acervo (ver acima).
+_CURVED_APOSTROPHES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "´": "'"})
+
+# Mínimo de tokens do nome mais curto. Um token só é subsequência de quase todo nome
+# ('Silva' cabe em 'Anderson Silva' e em 'Bruno Silva'), e casá-lo fundiria desconhecidos.
+_MIN_TOKENS = 2
+
+
+def _alias_tokens(name: str) -> list[str]:
+    """Tokens da chave de dedup, com o apóstrofo curvo já canonizado ao reto."""
+    return normalize_name(name.translate(_CURVED_APOSTROPHES)).split()
+
+
+def _is_subsequence_with_one_extra(shorter: Sequence[str], longer: Sequence[str]) -> bool:
+    """``shorter`` é subsequência ORDENADA de ``longer``, com exatamente um token a mais?
+
+    Ordenada porque um token infixado não reordena o nome; **um** token a mais porque é esse o
+    desvio medido -- aceitar dois ou mais trocaria a regra por inferência solta.
+    """
+    if len(shorter) < _MIN_TOKENS or len(longer) != len(shorter) + 1:
+        return False
+    restantes = iter(longer)
+    return all(token in restantes for token in shorter)
+
+
+def is_display_alias(name: str, other: str) -> bool:
+    """Os dois nomes de exibição descrevem a mesma pessoa sob um dos desvios medidos?
+
+    Verdadeiro quando as chaves coincidem depois de canonizar o apóstrofo curvo, ou quando uma
+    é a outra com **um** token infixado (apelido ou nome do meio). Falso para qualquer outra
+    diferença -- não é similaridade, não é distância de edição e não adivinha transliteração
+    ('Mehemmedeli Osmanli' e 'Mahammadali Osmanli' continuam distintos, e devem continuar: o
+    desempate ali é humano).
+
+    Simétrico. Chave idêntica devolve verdadeiro por construção (é trivialmente a mesma
+    pessoa); separar colisão de chave de desvio de exibição é tarefa de quem planeja a
+    mesclagem, não deste predicado.
+    """
+    tokens, outros = _alias_tokens(name), _alias_tokens(other)
+    if tokens == outros:
+        return True
+    curto, longo = sorted((tokens, outros), key=len)
+    return _is_subsequence_with_one_extra(curto, longo)

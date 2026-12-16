@@ -22,15 +22,16 @@ Campos estruturais (ausência **falha alto**)
   ``OrganizationId``), ``FightCard``. **``TimeZone`` não é estrutural**: vem nulo em eventos
   antigos de promoções fora do escopo (medido no id 380, ``Gladiator FC - Day 2``, de 2004), e
   sem ele ``local_date`` levanta em vez de cair para a data UTC.
-- Luta: ``FightId``, ``Fighters``.
+- Luta: ``FightId``, ``Fighters``, ``Result`` (o objeto; os campos **dentro** dele são
+  opcionais -- mesma assimetria de ``Outcome``).
 - Lutador: ``FighterId``, ``Name`` (objeto ``FirstName``/``LastName``/``NickName``), ``Corner``
   e ``Outcome`` (o objeto; os campos **dentro** dele são opcionais).
 
 Campos opcionais (ausência permanece **nula**, nunca zero nem sentinela)
 ------------------------------------------------------------------------
 ``TimeZone``, ``MMAId``, ``DOB``, ``Stance``, ``Height``, ``Reach``, ``Weight``,
-``NickName``, e os dois campos de dentro de ``Outcome``. Medido em 450 lutadores: ``Reach``
-falta em 50, ``MMAId`` em 69, ``DOB`` em 8, ``Stance`` em 2.
+``NickName``, os dois campos de dentro de ``Outcome`` e os três de dentro de ``Result``.
+Medido em 450 lutadores: ``Reach`` falta em 50, ``MMAId`` em 69, ``DOB`` em 8, ``Stance`` em 2.
 
 Unidades: **a unidade da borda está no nome do campo**
 ------------------------------------------------------
@@ -83,6 +84,7 @@ controle chega como ``"m:ss"`` e é convertido a segundos **na borda**, como tod
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import TypeVar
@@ -90,6 +92,8 @@ from typing import TypeVar
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from apps.bouts.enums import Corner
+
+logger = logging.getLogger(__name__)
 
 # Caminhos dos dois endpoints. Vivem aqui, junto do contrato que descrevem, e são importados
 # pelo cliente -- uma definição só, usada tanto na requisição quanto na mensagem de erro.
@@ -197,13 +201,49 @@ class UfcOfficialFighter(BaseModel):
         return corner
 
 
+class UfcOfficialResult(BaseModel):
+    """O desfecho de uma luta na fonte oficial, **cru**: rótulo, round e relógio.
+
+    O objeto é **estrutural** (presente em 75 de 75 lutas das capturas versionadas, sempre com
+    ``Method`` como primeira chave), mas os seus campos são **nulos** enquanto a luta não
+    aconteceu: ``event_live_1335`` (``Upcoming``) devolve os três como ``null`` em 13 de 13
+    lutas. Mesma assimetria de ``UfcOfficialOutcome``, e pela mesma razão: fosse o objeto
+    opcional, um rename degradaria para ``None`` e toda luta passaria a "sem desfecho" em
+    silêncio -- nenhuma seria promovida e nada acusaria o erro.
+
+    Nada é traduzido aqui. ``method_label`` é o rótulo da fonte (11 valores distintos medidos
+    em 1.355 payloads do cache) e ``ending_time`` é o relógio ``"m:ss"``; a tradução para
+    ``BoutMethod`` e a conversão a segundos vivem em ``ingestion.ufc_official.outcome``, porque
+    são domínio e não forma de payload (SPEC 012, D-P5).
+    """
+
+    model_config = _CONFIG
+
+    method_label: str | None = Field(default=None, alias="Method")
+    ending_round: int | None = Field(default=None, alias="EndingRound")
+    ending_time: str | None = Field(default=None, alias="EndingTime")
+
+
 class UfcOfficialFight(BaseModel):
-    """Uma luta: o identificador e os dois cantos. Ambos estruturais."""
+    """Uma luta: o identificador, a posição no card, os dois cantos e o desfecho. Estruturais.
+
+    ``fight_order`` é a posição da luta no card inteiro -- ``1`` é a **principal** --, e não a
+    posição dentro do segmento: medido nos 1.347 payloads do cache, é ``1..N`` contíguo e sem
+    repetição em **800 de 800** eventos do UFC com card, e veio presente, não-nulo e inteiro em
+    **11.860 de 11.860** lutas (todas as promoções, os dois endpoints). Daí ser estrutural.
+
+    Ele **não** é ``bouts.bout_order``, que guarda a fórmula da Cito (``1000 x seção +
+    posição``): são escalas diferentes da mesma ordem, e misturá-las dentro de um evento
+    quebraria a única semântica daquela coluna. Aqui ele serve para inserir o card na ordem
+    certa (ver ``ingestion.ufc_official.card_sync``).
+    """
 
     model_config = _CONFIG
 
     fight_id: int = Field(alias="FightId")
+    fight_order: int = Field(alias="FightOrder")
     fighters: list[UfcOfficialFighter] = Field(alias="Fighters")
+    result: UfcOfficialResult = Field(alias="Result")
 
 
 class UfcOfficialOrganization(BaseModel):
@@ -221,6 +261,28 @@ class UfcOfficialOrganization(BaseModel):
     name: str = Field(alias="Name")
 
 
+class UfcOfficialLocation(BaseModel):
+    """Onde o evento acontece. Objeto **estrutural**: presente em 1.347 de 1.347 payloads.
+
+    Os campos de dentro são opcionais porque a **ausência é real e medida** (2026-10-16, nos
+    mesmos 1.347): ``State`` nulo em 181, ``Venue`` em 23, ``City`` em 4. ``Country`` nunca veio
+    nulo, e é por isso que ``location_text`` nunca sai vazio. Mesma assimetria de ``Result`` e
+    ``Outcome`` -- o objeto é estrutural, o conteúdo dele não --, e pela mesma razão: fosse o
+    objeto opcional, um rename degradaria para ``None`` e todo evento passaria a "sem local" em
+    silêncio.
+
+    ``TriCode`` e ``VenueId`` ficam de fora por ``extra="ignore"``: não têm consumidor, e índice
+    sem consulta é custo sem contrapartida.
+    """
+
+    model_config = _CONFIG
+
+    city: str | None = Field(default=None, alias="City")
+    state: str | None = Field(default=None, alias="State")
+    country: str | None = Field(default=None, alias="Country")
+    venue: str | None = Field(default=None, alias="Venue")
+
+
 class UfcOfficialEvent(BaseModel):
     """Um evento e o seu card. ``FightCard`` é estrutural -- ausência falha alto."""
 
@@ -235,6 +297,7 @@ class UfcOfficialEvent(BaseModel):
     # há data de calendário confiável -- e a ausência NÃO degrada para UTC (ver ``local_date``).
     time_zone: str | None = Field(default=None, alias="TimeZone")
     organization: UfcOfficialOrganization = Field(alias="Organization")
+    location: UfcOfficialLocation = Field(alias="Location")
     fight_card: list[UfcOfficialFight] = Field(alias="FightCard")
 
     @field_validator("time_zone")
@@ -251,6 +314,28 @@ class UfcOfficialEvent(BaseModel):
                 f"Fuso em formato inesperado na fonte oficial: {value!r}; esperado 'GMT±HH:MM'."
             )
         return value
+
+    @property
+    def location_text(self) -> str | None:
+        """``"ABHA Arena, Doha Qatar"`` -- o texto que ``events.location`` guarda.
+
+        A **forma** copia a que o acervo já tem (``"Rogers Place, Edmonton Canada"``), para que a
+        tela não mostre dois padrões no mesmo lugar. Mas o conteúdo é o da fonte oficial, e o
+        nome do país **vai divergir**: ela publica ``"USA"`` onde a Cito publica
+        ``"United States"``. Traduzir exigiria uma tabela de países nossa -- dado inventado para
+        fazer duas fontes parecerem uma --, e o projeto prefere a divergência visível.
+
+        Diferente da Cito, em que ``location_text`` vem **pronto no payload**: aqui a fonte
+        publica os campos separados, então a composição acontece uma vez, aqui, e não em cada
+        chamador. Campo nulo simplesmente não entra; ``Country`` nunca é nulo (medido), então o
+        resultado só seria ``None`` se a fonte mudasse de forma.
+        """
+        venue, cidade_pais = (
+            self.location.venue,
+            " ".join(parte for parte in (self.location.city, self.location.country) if parte),
+        )
+        partes = [parte for parte in (venue, cidade_pais) if parte]
+        return ", ".join(partes) if partes else None
 
     @property
     def local_date(self) -> date:
@@ -371,6 +456,12 @@ class UfcOfficialStatLine(BaseModel):
         como valor plausível na comparação numérica e inventa divergência (ou concordância)
         onde não há dado. Valor que não é string também levanta -- a fonte publica relógio, e
         um número cru aqui significaria que a forma mudou.
+
+        **Não confundir com a irmã** ``ingestion.ufc_official.outcome.ending_time_to_seconds``,
+        que converte o mesmo formato ``"m:ss"`` com invariante **oposta**: este é tempo de
+        controle **acumulado na luta** e passa de 300 legitimamente (até 1500 em cinco rounds),
+        enquanto o tempo do desfecho é o instante **dentro do round** e tem teto. Quem procurar
+        "converter m:ss" vai achar as duas; usar a errada silenciaria a guarda da D-07.
         """
         if not isinstance(value, str):
             raise ValueError(f"Tempo da fonte oficial deveria ser string 'm:ss': {value!r}.")
@@ -443,6 +534,14 @@ class UfcOfficialFightGranularEnvelope(BaseModel):
 # antes de qualquer validação (ver ``is_absent_event_payload``).
 _EVENT_ENVELOPE_KEY = "LiveEventDetail"
 
+# Vocabulário COMPLETO de ``Status`` do evento, medido nos 1.347 payloads de
+# ``.cache/ufc_official/`` em 2026-10-15: ``Final`` 1.212, ``Over`` 103, ``Upcoming`` 18,
+# ``Canceled`` 14. Os três primeiros duráveis são **terminais** -- o evento acabou (``Final``,
+# ``Over``) ou nunca vai acontecer (``Canceled``, 14 de 14 com card vazio). Ver
+# ``is_durable_event_payload``, que é quem consome os dois conjuntos.
+_DURABLE_EVENT_STATUSES = frozenset({"Final", "Over", "Canceled"})
+_PROVISIONAL_EVENT_STATUSES = frozenset({"Upcoming"})
+
 
 def is_absent_event_payload(payload: object) -> bool:
     """``{"LiveEventDetail": {}}`` é como esta fonte diz "este ``eventId`` não existe".
@@ -460,6 +559,59 @@ def is_absent_event_payload(payload: object) -> bool:
         return False
     detail = payload.get(_EVENT_ENVELOPE_KEY)
     return isinstance(detail, dict) and not detail
+
+
+def is_durable_event_payload(payload: object) -> bool:
+    """O payload é **registro definitivo** do evento, logo pode ir para o disco e ser servido?
+
+    Existe porque o ``OfficialEventCache`` é agnóstico à forma de propósito -- ele guarda o JSON
+    cru e não passa por DTO nenhum --, e a durabilidade é uma pergunta sobre a **forma**. O
+    predicado mora aqui, ao lado de ``is_absent_event_payload``, e é **injetado** no cache por
+    quem o constrói. Pôr ``payload["LiveEventDetail"]["Status"]`` dentro de ``cache.py`` daria ao
+    cache conhecimento de forma, que é exatamente o que fez o ``EventStatsCache`` da Cito
+    esconder um campo por meses.
+
+    Durável é estado **terminal**: ``Final``, ``Over`` e ``Canceled``. Medido nos 1.347 payloads
+    de ``.cache/ufc_official/`` em 2026-10-15 -- ``Final`` 1.212, ``Over`` 103, ``Upcoming`` 18,
+    ``Canceled`` 14, e nenhum outro rótulo.
+
+    ``Upcoming`` **não** é durável, e é esse o conserto: o card ainda enche e o resultado ainda
+    não saiu. Cruzando estado com completude do card (toda luta com ``Method``), ``Upcoming``
+    completo aparece **zero** vezes, e os 18 ``Upcoming`` do cache são exatamente os eventos que
+    o botão de sincronização existe para sincronizar. Gravar o provisório congela o retrato, do
+    mesmo modo que gravar a ausência congelaria o buraco.
+
+    ``Canceled`` é durável **por medição**: os 14 têm card **vazio**, e evento cancelado nunca
+    ganha luta nem resultado. Re-sondá-lo para sempre não acrescentaria dado e alargaria os
+    buracos de id que a fronteira da descoberta precisa atravessar.
+
+    A completude do card **não** é o critério: 27 eventos ``Final`` têm luta sem ``Method``
+    (luta cancelada dentro de card realizado), e gatear por ela os poria em re-busca eterna. A
+    luta sem desfecho já tem destino visível -- ``translate_outcome`` devolve ``None``, a luta
+    fica ``scheduled`` e entra em ``without_outcome``.
+
+    Rótulo fora do vocabulário medido devolve ``False`` com **aviso**, nunca levanta: o predicado
+    roda dentro de uma varredura de mais de mil ids, e abortar nela por um rótulo novo pararia a
+    descoberta inteira. Quando não se pode decidir, o lado seguro é "não congele isto em disco".
+    """
+    if not isinstance(payload, dict):
+        return False
+    detail = payload.get(_EVENT_ENVELOPE_KEY)
+    if not isinstance(detail, dict):
+        return False
+    status = detail.get("Status")
+    if status in _DURABLE_EVENT_STATUSES:
+        return True
+    if status not in _PROVISIONAL_EVENT_STATUSES:
+        logger.warning(
+            "Evento %r da fonte oficial veio com Status %r, fora do vocabulário medido "
+            "(duráveis %s; provisório 'Upcoming'). Tratado como NÃO durável: não vai para o "
+            "cache e será re-sondado. Acrescente o rótulo ao mapa se ele for terminal.",
+            detail.get("EventId"),
+            status,
+            sorted(_DURABLE_EVENT_STATUSES),
+        )
+    return False
 
 
 def parse_event(payload: object, *, event_id: int) -> UfcOfficialEvent:

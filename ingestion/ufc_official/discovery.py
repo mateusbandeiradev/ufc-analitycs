@@ -30,8 +30,13 @@ de ordem cronológica. Logo, a descoberta incremental **não pode** assumir "bus
    criação do registro**, então um evento recém-anunciado recebe id acima do máximo conhecido. A
    fronteira é ancorada no **maior id já visto**, nunca na data do último evento ingerido -- que
    é exatamente a inferência que a não-ordenação proíbe.
-5. **Ausência não é cacheada.** Um id que hoje não existe pode existir amanhã; gravar a ausência
-   congelaria o buraco. Re-sondar buracos é irrelevante em custo (fonte gratuita, sem quota).
+5. **Ausência não é cacheada, e o provisório tampouco.** Um id que hoje não existe pode existir
+   amanhã; gravar a ausência congelaria o buraco. Pela mesma tese, evento ``Upcoming`` não vai
+   para o disco: gravá-lo congelaria o **retrato** de um card que ainda enche (ver
+   ``cache.OfficialEventCache`` e ``dto.is_durable_event_payload``). Re-sondar buracos e
+   provisórios é irrelevante em custo (fonte gratuita, sem quota). A fronteira continua ancorada
+   em ``known_ids`` -- que mede **exploração do espaço de ids**, não frescor de conteúdo, e por
+   isso não aplica o predicado de durabilidade.
 6. **A premissa da fronteira é falsificável e o alarme é o relatório.** Se a alocação de id
    deixar de ser monotônica na criação, a contagem de eventos da janela sem ``ufc_event_id``
    sobe entre execuções. A revarredura completa não precisa de flag: basta apagar o diretório de
@@ -72,7 +77,9 @@ from __future__ import annotations
 import argparse
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date
+from enum import StrEnum
 from itertools import count
 from pathlib import Path
 
@@ -86,7 +93,13 @@ from ingestion.normalize import normalize_name
 from ingestion.ufc_official import OFFICIAL_WINDOW_START
 from ingestion.ufc_official.cache import OfficialEventCache
 from ingestion.ufc_official.client import UfcOfficialClient
-from ingestion.ufc_official.dto import UfcOfficialError, is_absent_event_payload, parse_event
+from ingestion.ufc_official.dto import (
+    UfcOfficialError,
+    UfcOfficialEvent,
+    is_absent_event_payload,
+    is_durable_event_payload,
+    parse_event,
+)
 from ingestion.ufc_official.matching import (
     AmbiguousOfficialEventMatchError,
     OfficialCatalogItem,
@@ -127,8 +140,11 @@ class CatalogScan:
     uma varredura fria truncada: se ele ficar muito abaixo do intervalo conhecido da fonte, o
     intervalo tem um buraco maior que ``FRONTIER_MISS_STREAK``.
 
-    ``undatable`` são os eventos **do UFC** que a fonte não sabe datar (``TimeZone`` nulo): não
-    entram no catálogo e são nomeados, nunca datados por palpite.
+    ``utc_dated`` são os eventos **do UFC** que a fonte não sabe datar (``TimeZone`` nulo).
+    Desde 2026-10-16 eles **entram** no catálogo com a data **UTC** de ``StartTime``, e este
+    conjunto os nomeia. Antes eram descartados, e o campo se chamava ``undatable`` -- o nome
+    mudou porque "indatável" passou a ser falso, e campo com nome falso é a própria família de
+    defeito que esta sessão passou consertando.
     """
 
     items: tuple[OfficialCatalogItem, ...]
@@ -137,7 +153,37 @@ class CatalogScan:
     misses: int
     highest_id: int
     discarded_other_promotions: int
-    undatable: tuple[tuple[int, str], ...]
+    utc_dated: tuple[tuple[int, str], ...]
+
+
+class NameAlignRefusal(StrEnum):
+    """Por que o nome de um evento casado **não** foi alinhado ao da fonte oficial.
+
+    Motivos separados, nunca num balde só: cada um pede uma ação diferente de quem lê o log.
+    ``FROZEN_SNAPSHOT`` pede esperar (ou rodar com rede, que rebusca sozinho);
+    ``SEEDED_FROM_KAGGLE`` não pede nada -- é política, e permanente enquanto o seed chavear
+    pelo nome; ``NAME_COLLISION`` pede desempate humano entre dois eventos da mesma data.
+    """
+
+    FROZEN_SNAPSHOT = "frozen_snapshot"
+    SEEDED_FROM_KAGGLE = "seeded_from_kaggle"
+    NAME_COLLISION = "name_collision"
+
+
+@dataclass(frozen=True)
+class EventRename:
+    """Uma renomeação de evento, com o nome **antes** e **depois**.
+
+    ``refusal`` é ``None`` em toda entrada de ``DiscoveryReport.renamed`` (foi aplicada) e está
+    sempre preenchido em toda entrada de ``rename_refused``. As duas listas vivem separadas no
+    relatório porque respondem perguntas diferentes -- "o que mudou no acervo?" e "o que a fonte
+    queria mudar e nós recusamos?" --, e colapsá-las esconderia a segunda, que é a acionável.
+    """
+
+    event_id: int
+    before: str
+    after: str
+    refusal: NameAlignRefusal | None = None
 
 
 @dataclass(frozen=True)
@@ -152,10 +198,12 @@ class DiscoveryReport:
     segundo é ausência na fonte (nenhum candidato). Colapsá-los esconderia qual dos dois
     problemas a cobertura tem.
 
-    ``undatable`` vem da varredura e não é uma quinta categoria dos **nossos** eventos: são
-    eventos do UFC que a **fonte** não sabe datar. Aparece aqui porque, sem ele, o evento
-    persistido correspondente sairia como "não casado" -- diagnóstico errado, já que a fonte
-    tem o evento, só não tem a data dele.
+    ``utc_dated`` vem da varredura e não é uma categoria dos **nossos** eventos: são eventos do
+    UFC que a **fonte** não sabe datar e que entraram no catálogo pela data UTC.
+    ``matched_with_utc_date`` é o lado de cá da mesma história -- quais dos **nossos** eventos
+    casaram com um desses itens. Os dois existem porque respondem perguntas diferentes, e
+    porque degradar em silêncio trocaria um defeito ruidoso (o descarte, que gritava no log)
+    por um calado.
     """
 
     catalog_items: int
@@ -167,10 +215,19 @@ class DiscoveryReport:
     # centenas de eventos -- nomeá-los todos viraria ruído. O de roster é corroboração indireta
     # e chega a um punhado de eventos; cada um precisa ser inspecionável pelo nome.
     matched_by_roster: tuple[tuple[int, str], ...]
+    # Nossos eventos que casaram com um item cuja data veio da UTC (a fonte omitiu o fuso).
+    # Ortogonal ao tier: um evento pode estar aqui **e** em ``matched_by_roster``, porque os dois
+    # descrevem coisas diferentes -- a procedência da data e o critério da corroboração.
+    matched_with_utc_date: tuple[tuple[int, str], ...]
     needs_review: tuple[tuple[int, str], ...]
     unmatched: tuple[tuple[int, str], ...]
     ambiguous: tuple[tuple[int, str], ...]
-    undatable: tuple[tuple[int, str], ...]
+    utc_dated: tuple[tuple[int, str], ...]
+    # Nomes alinhados ao da autoridade nesta execução, e os que foram recusados com o motivo.
+    # Ortogonais ao casamento: só evento **casado** chega a ser considerado, e um nome recusado
+    # não impede o ``ufc_event_id`` de ser escrito.
+    renamed: tuple[EventRename, ...]
+    rename_refused: tuple[EventRename, ...]
 
     @property
     def matched(self) -> int:
@@ -267,7 +324,7 @@ def discover_official_catalog(
     highest_known = max(known, default=0)
 
     items: list[OfficialCatalogItem] = []
-    undatable: list[tuple[int, str]] = []
+    utc_dated: list[tuple[int, str]] = []
     fetched = 0
     cache_hits = 0
     misses = 0
@@ -280,7 +337,9 @@ def discover_official_catalog(
             break
 
         payload, cache_hit = cache.get_or_fetch(
-            event_id, lambda id_alvo: _fetch_payload(client, id_alvo)
+            event_id,
+            lambda id_alvo: _fetch_payload(client, id_alvo),
+            is_durable=is_durable_event_payload,
         )
         if payload is None:
             misses += 1
@@ -295,26 +354,29 @@ def discover_official_catalog(
         highest_id = event_id
 
         # Único ponto da varredura que conhece a forma do payload. A ordem das duas guardas é
-        # load-bearing: a promoção é checada ANTES da data local, porque há evento fora do
-        # escopo sem ``TimeZone`` na fonte (id 380) e calcular a data dele levantaria por um
-        # evento que nem nos interessa.
+        # load-bearing: a promoção é checada ANTES da data, porque há evento fora do escopo sem
+        # ``TimeZone`` na fonte (id 380) e não há razão para datar um evento que nem nos
+        # interessa -- nem por degradação.
         event = parse_event(payload, event_id=event_id)
         if event.organization.organization_id != UFC_ORGANIZATION_ID:
             discarded += 1
             continue
-        if event.time_zone is None:
-            undatable.append((event_id, event.name))
-            continue
+        local_date, from_utc = _catalog_date(event)
+        if from_utc:
+            utc_dated.append((event_id, event.name))
         items.append(
             OfficialCatalogItem(
                 event_id=str(event.event_id),
                 name=event.name,
-                local_date=event.local_date,
+                local_date=local_date,
                 fighter_names=frozenset(
                     normalize_name(f"{fighter.name.first_name} {fighter.name.last_name}")
                     for fight in event.fight_card
                     for fighter in fight.fighters
                 ),
+                local_date_from_utc=from_utc,
+                from_frozen_snapshot=cache_hit and not is_durable_event_payload(payload),
+                location=event.location_text,
             )
         )
 
@@ -328,11 +390,13 @@ def discover_official_catalog(
         misses,
         highest_id,
     )
-    for event_id, name in undatable:
+    for event_id, name in utc_dated:
         logger.warning(
-            "Evento %r (eventId %d) do UFC ficou FORA do catálogo: a fonte não traz 'TimeZone' "
-            "para ele, então não há data de calendário confiável -- e assumir a UTC deslocaria "
-            "o evento em um dia. Medido em 1.067 payloads: um caso em 603 eventos do UFC.",
+            "Evento %r (eventId %d) do UFC entrou no catálogo com a data **UTC**: a fonte não "
+            "traz 'TimeZone' para ele. O erro máximo é de um dia, que a janela de candidatura "
+            "do casamento (±1 dia) absorve, e a corroboração por nome ou roster segue "
+            "obrigatória -- nada casa só por data. Medido em 1.347 payloads (2026-10-16): 4 "
+            "eventos do UFC, ids 1069, 1171, 1287 e 1348.",
             name,
             event_id,
         )
@@ -343,8 +407,46 @@ def discover_official_catalog(
         misses=misses,
         highest_id=highest_id,
         discarded_other_promotions=discarded,
-        undatable=tuple(undatable),
+        utc_dated=tuple(utc_dated),
     )
+
+
+def _catalog_date(event: UfcOfficialEvent) -> tuple[date, bool]:
+    """A data do item de catálogo e se ela veio da **UTC**: ``(data, degradada)``.
+
+    Caminho normal: ``event.local_date``, o instante de ``StartTime`` sob o fuso de ``TimeZone``.
+    Quando a fonte **omite** o fuso (4 eventos do UFC em 1.347 payloads, medido em 2026-10-16),
+    degrada para a data UTC em vez de descartar o evento.
+
+    Por que degradar é seguro aqui -- e **só** aqui
+    -----------------------------------------------
+    1. O erro máximo entre a data UTC e a data local do mesmo instante é **exatamente um dia**
+       (fusos de -12:00 a +14:00), e ``matching._EVENT_DATE_TOLERANCE`` é ``±1 dia``. O item
+       degradado nunca cai fora da janela de candidatura **por causa da degradação**.
+    2. Candidatura não é casamento. O tier de nome ou o de roster (``>= 4`` lutadores em comum)
+       tem de corroborar, e candidato único sem corroboração é **recusado** de propósito. É a
+       corroboração que protege, não a tolerância.
+    3. A janela da **RF-03** não é decidida por esta data: ``select_window_events`` a decide
+       sobre ``events.date``, o lado persistido, e é a guarda única dela. Um evento persistido
+       fora da janela nunca chega a ser considerado, então a degradação não pode arrastar nada
+       para dentro dela. Esta era a razão que a política anterior dava para descartar -- e ela
+       não vale neste caminho.
+
+    Por isso a degradação mora **na descoberta** e não em ``UfcOfficialEvent.local_date``, que
+    segue levantando: o DTO é a borda tipada e o seu trabalho é dizer o que a fonte diz, e para
+    estes eventos ela diz "não sei o fuso". Devolver dali uma data que a fonte não publica
+    fabricaria fato na borda e exportaria para todo consumidor futuro uma garantia que só este
+    caminho oferece (a janela e a corroboração).
+
+    O limite, declarado: se a data persistida e a local verdadeira já divergirem um dia -- a
+    divergência residual entre fontes que a tolerância existe para absorver --, a degradação soma
+    o seu e o evento **segue** sem casar. Ela nunca é pior que o descarte, que nunca casa; só
+    pode deixar de recuperar. Medido nos 3 eventos reais: a data UTC coincide com a persistida
+    nos três.
+    """
+    if event.time_zone is None:
+        return event.start_time.date(), True
+    return event.local_date, False
 
 
 def _assign_if_changed(event: Event, item: OfficialCatalogItem) -> None:
@@ -353,13 +455,115 @@ def _assign_if_changed(event: Event, item: OfficialCatalogItem) -> None:
         event.ufc_event_id = item.event_id
 
 
+# ``source`` da linha cujo nome **não** é realinhável: o seed do Kaggle chaveia o get-or-create
+# em ``(name, date)`` EXATA (``seed_events.load_events``) e o CSV não traz identificador nenhum
+# de reserva -- o nome é a única chave que o criador daquela linha possui.
+_SOURCE_SEM_IDENTIFICADOR = "kaggle"
+
+
+def names_in_use(session: Session) -> dict[tuple[str, date], int]:
+    """``(name, date) -> event_id`` de **todos** os eventos: a chave que o banco torna única.
+
+    Uma consulta, materializada **fora** do laço do mapeamento. Cobre o acervo inteiro, não só a
+    janela: a unicidade de ``uq_event_name_date`` não conhece janela, e um evento de fora dela na
+    mesma data ocuparia a chave do mesmo jeito.
+    """
+    return {
+        (name, event_date): event_id
+        for event_id, name, event_date in session.execute(select(Event.id, Event.name, Event.date))
+    }
+
+
+def _align_event_name(
+    event: Event, item: OfficialCatalogItem, *, in_use: dict[tuple[str, date], int]
+) -> EventRename | None:
+    """Alinha ``event.name`` ao nome da autoridade; devolve a mudança, a recusa, ou ``None``.
+
+    ``None`` significa "nada a fazer": os nomes já coincidem. Não é mudança, não vai para o
+    relatório e **não** produz ``UPDATE`` -- é a mesma disciplina de ``_assign_if_changed``, e é
+    o que torna o rerun gratuito também aqui.
+
+    Os três portões, e em que cada um está chaveado
+    -----------------------------------------------
+    A pergunta não é *"o nome difere?"* -- é *"escrever este nome é seguro e melhor?"*. Os três
+    recusam por razões **mecânicas**, nunca por juízo sobre a qualidade do rótulo:
+
+    1. **A linha veio do seed do Kaggle** (``SEEDED_FROM_KAGGLE``). A regra é "só realinho nome
+       em que o get-or-create do criador não depende". O do Kaggle depende: chaveia em
+       ``(name, date)`` exata, sem identificador de reserva no CSV, então um re-seed inseriria
+       duplicata do evento **e de todas as lutas dele** (``upsert_bout`` chaveia em
+       ``(event_id, par)``, e um ``event_id`` novo parte de índice vazio). Irrecuperável contra
+       cosmético. Os criadores que **não** dependem do nome foram conferidos um a um:
+       ``cito.sync_scheduled.upsert_scheduled_event`` e ``cito.gap_sync.select_gap_events``
+       buscam por identificador exato antes do nome, e ``incremental.upsert_event`` passou a
+       fazê-lo nesta mesma sprint -- era defeito latente, com o identificador à mão e sem uso.
+    2. **O nome veio de retrato congelado** (``FROZEN_SNAPSHOT``). Payload ``Upcoming`` servido
+       do disco é o card de quando o arquivo foi escrito, não o de hoje: o do evento oficial 1339
+       diz ``'UFC Fight Night'`` enquanto a fonte publica ``'UFC Fight Night: Moicano vs.
+       Nolan'``. Escrever o congelado é pior que não escrever por **duas** razões, e a segunda é
+       a que importa: além de perder informação, nome genérico é mais colidível por nome
+       normalizado na janela de ±1 dia, e um item novo do catálogo poderia se grudar ao evento
+       errado. Com rede o caso não acontece -- ``cache.get_or_fetch`` recusa o hit no não-durável
+       e rebusca --, então a recusa é temporária por construção: a execução seguinte alinha.
+    3. **O nome novo já está ocupado na mesma data** (``NAME_COLLISION``). ``events`` tem
+       ``UniqueConstraint("name", "date")``: sem a guarda, a violação apareceria no ``flush`` e
+       derrubaria a execução **inteira**, levando consigo os ``ufc_event_id`` que a mesma
+       transação acabou de escrever. Medido em 2026-10-16: zero colisões entre as 38 renomeações
+       propostas -- a guarda troca um defeito que mata a execução por uma recusa nomeada.
+
+    ``source`` **não muda** em nenhum caminho: é a origem da LINHA, não do campo (CLAUDE.md), e
+    compor valores é proibido. A procedência do nome fica no log e no relatório.
+    """
+    if event.name == item.name:
+        return None
+
+    proposta = EventRename(event_id=event.id, before=event.name, after=item.name)
+    if event.source == _SOURCE_SEM_IDENTIFICADOR:
+        return replace(proposta, refusal=NameAlignRefusal.SEEDED_FROM_KAGGLE)
+    if item.from_frozen_snapshot:
+        return replace(proposta, refusal=NameAlignRefusal.FROZEN_SNAPSHOT)
+    ocupante = in_use.get((item.name, event.date))
+    if ocupante is not None and ocupante != event.id:
+        return replace(proposta, refusal=NameAlignRefusal.NAME_COLLISION)
+
+    # A chave velha é liberada e a nova ocupada, para que duas renomeações da mesma data não
+    # colidam entre si. ``pop`` tolerante: a ausência da chave velha não é motivo para derrubar
+    # a execução, e o unico efeito de remove-la e' liberar o lugar.
+    in_use.pop((event.name, event.date), None)
+    in_use[(item.name, event.date)] = event.id
+    event.name = item.name
+    return proposta
+
+
+# O que fazer diante de cada recusa. Mora junto do log porque é mensagem para humano, e separado
+# do enum porque o enum é o **fato** e isto é a orientação -- um dia a orientação muda e o fato
+# não.
+_RENAME_REFUSAL_HINT: dict[NameAlignRefusal, str] = {
+    NameAlignRefusal.SEEDED_FROM_KAGGLE: (
+        "A linha veio do seed do Kaggle, cujo get-or-create chaveia em (name, date) EXATA sem "
+        "identificador de reserva: renomeá-la faria um re-seed inserir duplicata do evento e de "
+        "todas as lutas dele. Nada a fazer -- é política, não falha."
+    ),
+    NameAlignRefusal.FROZEN_SNAPSHOT: (
+        "O nome da fonte veio de um retrato CONGELADO em disco (payload 'Upcoming' de quando o "
+        "arquivo foi escrito), não do que ela publica hoje. Rode com rede: o predicado de "
+        "durabilidade rebusca o provisório sozinho e a execução seguinte alinha o nome fresco."
+    ),
+    NameAlignRefusal.NAME_COLLISION: (
+        "Outro evento da MESMA data já ocupa esse nome, e events tem UniqueConstraint(name, "
+        "date): escrever violaria a chave e derrubaria a execução inteira. O desempate é humano "
+        "-- confira se os dois eventos não são o mesmo evento duplicado."
+    ),
+}
+
+
 def _log_coverage(report: DiscoveryReport) -> None:
     """Emite o relatório de cobertura via ``logging`` (``print`` é proibido, regra T20)."""
     logger.info(
         "Resumo do mapeamento da fonte oficial: itens de catálogo (UFC)=%d; descartados de "
         "outras promoções=%d; eventos da janela=%d; cobertura %d/%d (%.1f%%); casados por "
-        "nome=%d; casados por roster=%d; em revisão=%d; não casados=%d; ambíguos=%d; "
-        "ids baixados=%d; cache hits=%d",
+        "nome=%d; casados por roster=%d; casados com data UTC=%d; em revisão=%d; "
+        "não casados=%d; ambíguos=%d; ids baixados=%d; cache hits=%d",
         report.catalog_items,
         report.discarded_other_promotions,
         report.total,
@@ -368,6 +572,7 @@ def _log_coverage(report: DiscoveryReport) -> None:
         report.coverage * 100,
         report.matched_by_name,
         len(report.matched_by_roster),
+        len(report.matched_with_utc_date),
         len(report.needs_review),
         len(report.unmatched),
         len(report.ambiguous),
@@ -396,10 +601,20 @@ def _log_coverage(report: DiscoveryReport) -> None:
             name,
             event_id,
         )
-    for event_id, name in report.undatable:
+    for event_id, name in report.matched_with_utc_date:
         logger.warning(
-            "Evento %r (eventId %d) do UFC ficou fora do catálogo por falta de 'TimeZone' na "
-            "fonte: se ele existe na nossa base, aparece acima como NÃO CASADO.",
+            "Evento %r (id %d) casado com um item cuja data veio da **UTC**: a fonte não traz "
+            "'TimeZone' para esse evento. A corroboração foi a de sempre (nome ou roster) e a "
+            "diferença de data é de no máximo um dia, dentro da janela de candidatura -- mas "
+            "vale inspeção, porque a data do item não é a data local publicada.",
+            name,
+            event_id,
+        )
+    for event_id, name in report.utc_dated:
+        logger.warning(
+            "Evento %r (eventId %d) do UFC entrou no catálogo com a data UTC (a fonte não traz "
+            "'TimeZone'). Se ele casou, aparece acima; se não, aparece abaixo como NÃO CASADO "
+            "ou EM REVISÃO -- e aí o problema é outro, não a data.",
             name,
             event_id,
         )
@@ -408,6 +623,24 @@ def _log_coverage(report: DiscoveryReport) -> None:
             "Evento %r (id %d) NÃO CASADO: nenhum candidato na janela de data da fonte oficial.",
             name,
             event_id,
+        )
+    for rename in report.renamed:
+        logger.info(
+            "Evento id %d RENOMEADO para o nome da autoridade: %r -> %r. A fonte oficial é a "
+            "autoridade do nome de exibição; 'source' da linha NÃO muda (é a origem da linha, "
+            "não do campo).",
+            rename.event_id,
+            rename.before,
+            rename.after,
+        )
+    for rename in report.rename_refused:
+        logger.warning(
+            "Evento %r (id %d) NÃO renomeado para %r (%s). %s",
+            rename.before,
+            rename.event_id,
+            rename.after,
+            rename.refusal,
+            _RENAME_REFUSAL_HINT[rename.refusal] if rename.refusal is not None else "",
         )
 
 
@@ -426,12 +659,17 @@ def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryRepo
     events = select_window_events(session)
     # Uma consulta, FORA do laço: por evento seriam ~641 por execução (N+1).
     rosters = persisted_rosters(session, events)
+    # Idem, e cobrindo o acervo inteiro: a chave única do banco não conhece a janela.
+    in_use = names_in_use(session)
 
     matched_by_name = 0
     matched_by_roster: list[tuple[int, str]] = []
+    matched_with_utc_date: list[tuple[int, str]] = []
     needs_review: list[tuple[int, str]] = []
     unmatched: list[tuple[int, str]] = []
     ambiguous: list[tuple[int, str]] = []
+    renamed: list[EventRename] = []
+    rename_refused: list[EventRename] = []
 
     for event in events:
         candidates = official_event_candidates(event, catalog)
@@ -451,6 +689,15 @@ def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryRepo
             matched_by_name += 1
         else:
             matched_by_roster.append((event.id, event.name))
+        # Ortogonal ao tier, e por isso um ``if`` à parte e não um ``elif``: a procedência da
+        # data e o critério da corroboração são fatos diferentes sobre o mesmo casamento.
+        if match.item.local_date_from_utc:
+            matched_with_utc_date.append((event.id, event.name))
+        # Depois das categorias do casamento, porque elas reportam o nome **antes** do
+        # alinhamento -- é por ele que quem lê o log reconhece o evento que tinha no acervo.
+        rename = _align_event_name(event, match.item, in_use=in_use)
+        if rename is not None:
+            (rename_refused if rename.refusal is not None else renamed).append(rename)
 
     report = DiscoveryReport(
         catalog_items=len(catalog),
@@ -459,10 +706,13 @@ def map_official_event_ids(session: Session, scan: CatalogScan) -> DiscoveryRepo
         cache_hits=scan.cache_hits,
         matched_by_name=matched_by_name,
         matched_by_roster=tuple(matched_by_roster),
+        matched_with_utc_date=tuple(matched_with_utc_date),
         needs_review=tuple(needs_review),
         unmatched=tuple(unmatched),
         ambiguous=tuple(ambiguous),
-        undatable=scan.undatable,
+        utc_dated=scan.utc_dated,
+        renamed=tuple(renamed),
+        rename_refused=tuple(rename_refused),
     )
     _log_coverage(report)
     return report

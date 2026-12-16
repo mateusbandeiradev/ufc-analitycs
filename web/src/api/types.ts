@@ -167,6 +167,87 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/events/{event_id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync Event Endpoint
+         * @description Promove as lutas ``scheduled`` do event com o desfecho da fonte, e declara o custo.
+         *
+         *     Idempotente **por estado, não por flag** (RF-04): evento sem luta agendada responde 200 com
+         *     zero promovidas, sem escrever e sem consultar fonte nenhuma -- segundo clique custa zero,
+         *     inclusive zero quota.
+         *
+         *     404 quando o event não existe; **409 ``missing_official_id``** quando ele existe mas não tem
+         *     ``ufc_event_id``, sem gastar chamada nenhuma (RF-02).
+         */
+        post: operations["sync_event_endpoint_api_v1_events__event_id__sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/catalog/discover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Discover Catalog Endpoint
+         * @description Varre o catálogo oficial e grava ``events.ufc_event_id`` nos eventos que a fonte corrobora.
+         *
+         *     Operação de manutenção de **catálogo**, não de um evento: uma execução mapeia **todos** os
+         *     pendentes da janela, não só o evento que o humano clicou. Custa dezenas de requisições
+         *     sequenciais, sem paralelismo (decisão do M7, para não parecer abuso da origem), e **zero
+         *     quota** -- a fonte oficial é gratuita e o gate da Cito não se aplica a ela (RF-09, D-05).
+         *
+         *     É este endpoint que desbloqueia os eventos agendados sem identificador, para os quais o
+         *     ``POST /events/{id}/sync`` responde 409 ``missing_official_id``.
+         *
+         *     Desde 2026-12-10 é o **passo completo** da sincronização automática
+         *     (``services.sync_official_catalog``): além de carimbar, cria os eventos que faltam, completa
+         *     os cards e promove os resultados -- só com a fonte oficial, nunca a Cito. O mesmo passo roda
+         *     sozinho ao subir a API e a cada 6 horas; este endpoint é o que a SPA chama para forçá-lo, e
+         *     as execuções nunca se sobrepõem (``auto_sync.run_catalog_sync``).
+         */
+        post: operations["discover_catalog_endpoint_api_v1_catalog_discover_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/catalog/sync-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Catalog Sync Status Endpoint
+         * @description Estado da sincronização automática: a SPA dispara o ``discover`` quando ela é antiga.
+         */
+        get: operations["catalog_sync_status_endpoint_api_v1_catalog_sync_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/bouts/{bout_id}": {
         parameters: {
             query?: never;
@@ -528,9 +609,16 @@ export interface components {
          *     sem esta coluna, a pipeline de features e o histórico do lutador tratariam uma luta que
          *     ainda não ocorreu como se fosse passado. ``COMPLETED`` é o default do model -- é ele que
          *     preserva a semântica de toda escrita que existia antes da coluna.
+         *
+         *     ``CANCELLED`` é a luta agendada que **não aconteceu** naquele evento: a fonte oficial
+         *     publicou um dos lutadores contra outro adversário (troca de última hora), ou encerrou o
+         *     evento sem nenhum dos dois no card (luta riscada ou remarcada). Ela não é
+         *     apagada porque pode ter predições registradas, e não é reaproveitada porque a predição
+         *     seria avaliada contra outra luta. Todo leitor de luta realizada filtra ``COMPLETED``, então
+         *     ela fica fora de features, histórico e head-to-head sem mudança neles.
          * @enum {string}
          */
-        BoutStatus: "completed" | "scheduled";
+        BoutStatus: "completed" | "scheduled" | "cancelled";
         /**
          * CardBoutPredictionOut
          * @description Predição neutra de canto de uma luta do card, ou o motivo da ausência.
@@ -557,6 +645,53 @@ export interface components {
             /** Unavailable Reason */
             unavailable_reason: string | null;
             unavailable_code: components["schemas"]["UnavailableCode"] | null;
+        };
+        /**
+         * CatalogDiscoverReportOut
+         * @description Relatório da varredura de catálogo. **Sem quota** (D-05): a fonte oficial é gratuita.
+         *
+         *     ``mapped`` conta eventos que **ganharam** ``ufc_event_id`` nesta execução -- medido pelo
+         *     estado (pendentes antes menos pendentes depois), nunca pela narração do relatório de
+         *     cobertura, que conta "corroborado pela fonte" e num rerun devolveria o total inteiro de novo.
+         */
+        CatalogDiscoverReportOut: {
+            /** Mapped */
+            mapped: number;
+            /** Still Unmapped */
+            still_unmapped: number;
+            /** Requests Spent */
+            requests_spent: number;
+            /** Events Created */
+            events_created: number;
+            /** Bouts Inserted */
+            bouts_inserted: number;
+            /** Bouts Promoted */
+            bouts_promoted: number;
+            /** Bouts Cancelled */
+            bouts_cancelled: number;
+            /** Events Failed */
+            events_failed: number;
+            /** Bouts Stats Filled */
+            bouts_stats_filled: number;
+        };
+        /**
+         * CatalogSyncStatusOut
+         * @description Estado da sincronização automática, que a SPA consulta para decidir se dispara.
+         *
+         *     ``last_finished_at`` é o fim da última execução **bem-sucedida**; ``None`` quando ainda não
+         *     houve uma neste processo.
+         */
+        CatalogSyncStatusOut: {
+            /** Running */
+            running: boolean;
+            /** Last Started At */
+            last_started_at: string | null;
+            /** Last Finished At */
+            last_finished_at: string | null;
+            /** Last Error */
+            last_error: string | null;
+            /** Interval Hours */
+            interval_hours: number;
         };
         /**
          * CommonOpponentBoutOut
@@ -750,6 +885,47 @@ export interface components {
             no_contests: number;
             /** Dq */
             dq: number;
+        };
+        /**
+         * EventSyncReportOut
+         * @description Relatório do que o clique de sincronização fez -- e do que custou (RF-03).
+         *
+         *     ``without_outcome`` é a **soma** de dois diagnósticos que o domínio mantém separados: luta
+         *     casada cujo desfecho a fonte ainda não publicou, e luta agendada que não existe no card da
+         *     fonte (grafia divergente ou card remontado). O contrato HTTP pede um número só; o log do
+         *     service continua nomeando cada causa.
+         *
+         *     ``source_used`` tem definição **única** em ``services.SOURCE_USED_DESCRIPTION``, publicada
+         *     como o ``description`` do campo. Não é parafraseada aqui de propósito: a paráfrase é o que
+         *     deixou o contrato publicado dizer uma coisa e o código fazer outra.
+         */
+        EventSyncReportOut: {
+            /** Promoted */
+            promoted: number;
+            /** Without Outcome */
+            without_outcome: number;
+            /**
+             * Source Used
+             * @description A fonte de **menor precedência acionada para resolver desfecho** nesta execução.
+             *
+             *     "Acionada" significa que havia luta agendada que ela tentaria resolver -- não que ela foi lida.
+             *     A autoridade (fonte oficial) é lida em **toda** execução, de graça e sem quota, para comparar o
+             *     card persistido com o dela; essa leitura, sozinha, não aciona fonte nenhuma.
+             *
+             *     - ``"ufc_official"``: a autoridade foi acionada, e a substituta não.
+             *     - ``"cito"``: a substituta de menor precedência foi acionada, porque a autoridade não tinha o
+             *       desfecho de alguma luta. Vale **mesmo quando ela não gravou nada**: uma falha da Cito degrada
+             *       para 200 (DP-07) e o campo segue ``"cito"``, porque o fato que importa a jusante (ADR 0008) é
+             *       que este evento *precisou* de dado de menor precedência -- e porque a quota já estava paga.
+             *     - ``"none"``: nenhuma fonte foi acionada, porque o evento não tinha luta agendada. **Não**
+             *       significa "nenhuma requisição aconteceu".
+             *
+             *     Este campo é sobre **precedência**, não sobre custo: o custo é ``quota_calls_spent``, ao lado.
+             * @enum {string}
+             */
+            source_used: "ufc_official" | "cito" | "none";
+            /** Quota Calls Spent */
+            quota_calls_spent: number;
         };
         /**
          * FeaturesFreshnessOut
@@ -1313,6 +1489,119 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sync_event_endpoint_api_v1_events__event_id__sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                event_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EventSyncReportOut"];
+                };
+            };
+            /** @description Event não encontrado */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Event sem ufc_event_id (missing_official_id): chame POST /api/v1/catalog/discover antes. Nenhuma chamada a fonte alguma foi gasta. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description A fonte oficial publicou desfecho que não se traduz (unmapped_outcome_label) ou mudou de contrato (source_contract_changed), ou a Cito publicou conteúdo que o fallback recusa traduzir (cito_outcome_rejected): repetir não conserta nenhum dos três -- e no último ainda custaria quota de novo. As promoções que a fonte oficial já havia feito ficam gravadas. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Fonte oficial indisponível (official_source_unavailable) */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    discover_catalog_endpoint_api_v1_catalog_discover_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogDiscoverReportOut"];
+                };
+            };
+            /** @description A fonte oficial mudou de contrato (source_contract_changed) */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Fonte oficial indisponível (official_source_unavailable) */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    catalog_sync_status_endpoint_api_v1_catalog_sync_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogSyncStatusOut"];
                 };
             };
         };

@@ -192,6 +192,22 @@ def test_list_event_bouts_inclui_a_luta_agendada(db_session: Session) -> None:
     assert {bout.status for bout in rows} == {BoutStatus.COMPLETED, BoutStatus.SCHEDULED}
 
 
+def test_list_event_bouts_exclui_a_luta_cancelada(db_session: Session) -> None:
+    """Luta ``cancelled`` (troca de adversário) não é do card: nunca aconteceu nem vai acontecer.
+
+    O card alimenta a tela, a predição de card e o walk-forward; nos três ela seria uma luta
+    fantasma. Ela continua no acervo, com as predições registradas para ela.
+    """
+    event = _add_event(db_session, "UFC Fight Night", date(2026, 10, 17))
+    realizada = _add_bout(db_session, event, status=BoutStatus.COMPLETED)
+    agendada = _add_bout(db_session, event, status=BoutStatus.SCHEDULED)
+    _add_bout(db_session, event, status=BoutStatus.CANCELLED)
+
+    bouts = list_event_bouts(db_session, event.id)
+
+    assert {bout.id for bout in bouts} == {realizada.id, agendada.id}
+
+
 def test_list_event_bouts_ordena_por_bout_order_com_nulos_no_fim(db_session: Session) -> None:
     """Ponto 2 da varredura: a ordem do card é ``bout_order asc nulls_last, id asc``.
 
@@ -585,7 +601,6 @@ def test_summarize_event_bouts_card_misto_conta_so_as_realizadas(db_session: Ses
 def test_summarize_event_bouts_realizada_sem_metodo_fica_fora_e_avisa(
     db_session: Session,
     caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Luta ``completed`` com ``method`` nulo fica fora de tudo e gera aviso no log.
 
@@ -593,15 +608,12 @@ def test_summarize_event_bouts_realizada_sem_metodo_fica_fora_e_avisa(
     ``status='completed'`` juntos --, então silenciar o caso faria a soma dos baldes bater
     com um ``n_bouts`` que esconde a linha. O aviso vai por ``logging``, nunca ``print``.
 
-    O ``disabled = False`` não é adorno: ``alembic/env.py`` chama ``fileConfig`` sem
-    ``disable_existing_loggers=False``, e o default dessa função **desliga** todo logger já
-    existente. Como ``tests/test_migrations.py`` carrega a config do Alembic, qualquer teste
-    que rode depois dele encontra os loggers da aplicação mudos -- e este teste passava
-    sozinho e falhava na suíte inteira. O ``monkeypatch`` restaura o estado no teardown; a
-    correção na raiz (um argumento em ``alembic/env.py``) está reportada como follow-up,
-    porque muda o comportamento de log de ``alembic upgrade`` e não é escopo desta sprint.
+    Este teste precisava de um ``monkeypatch`` do ``disabled`` do logger até a Sprint 012-02:
+    ``alembic/env.py`` chamava ``fileConfig`` com o default ``disable_existing_loggers=True``,
+    que **desliga** todo logger já existente, e ``tests/test_migrations.py`` é coletado antes
+    de ``apps/**``. A causa foi consertada na raiz (um argumento em ``alembic/env.py``, com a
+    razão no comentário de lá), então o contorno saiu daqui.
     """
-    monkeypatch.setattr(logging.getLogger("apps.events.selectors"), "disabled", False)
     event = _add_event(db_session, "UFC 300", date(2024, 4, 13))
     vencedor = FighterFactory.build(name="Alex Pereira")
     db_session.add(vencedor)

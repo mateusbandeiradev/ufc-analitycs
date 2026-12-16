@@ -46,6 +46,12 @@ from ingestion.normalize import normalize_event_name
 # ``TimeZone``). Uma janela simétrica de um dia absorve a divergência residual entre as fontes.
 # NÃO é heurística de nome: a data é dado real das duas pontas. Mesma tolerância do casamento da
 # Cito, pelo mesmo motivo.
+#
+# **Um segundo consumidor depende do dia inteiro** (2026-10-16): quando a fonte omite o
+# ``TimeZone``, a descoberta entra com a data **UTC** no lugar da local
+# (``local_date_from_utc=True``). O erro máximo entre as duas é exatamente um dia -- fusos vão de
+# -12:00 a +14:00 --, então é esta janela que o absorve. Encolher a tolerância desligaria aquela
+# recuperação **em silêncio**: o evento voltaria a não casar sem que nada acusasse.
 _EVENT_DATE_TOLERANCE = timedelta(days=1)
 
 # Nomes normalizados em comum exigidos para o roster corroborar um candidato (Sprint 008-08).
@@ -98,6 +104,30 @@ class OfficialCatalogItem:
     # Sai do ``FightCard`` do payload que o cache já guarda em disco: o roster **não custa
     # requisição nenhuma**, nem endpoint novo, nem campo novo do DTO.
     fighter_names: frozenset[str]
+    # ``True`` quando ``local_date`` é a data **UTC** de ``StartTime``, e não a local: a fonte
+    # omitiu o ``TimeZone`` (medido em 2026-10-16: 4 eventos do UFC em 1.347 payloads). O
+    # casamento **não** lê este campo -- a candidatura e as duas corroborações seguem idênticas
+    # --, e é de propósito: o grau de confiança do critério não muda, só a procedência da data.
+    # Quem o lê é o relatório da descoberta, para que o casamento assim apareça nomeado em vez
+    # de se misturar aos demais. Default ``False`` porque a degradação é a exceção.
+    local_date_from_utc: bool = False
+    # ``True`` quando este item foi projetado de um payload **servido do disco** que **não** é
+    # registro durável -- um retrato congelado do evento (``Upcoming``), não o que a fonte
+    # publica hoje. Acontece só no modo offline: com cliente, ``cache.get_or_fetch`` recusa o
+    # hit no não-durável e rebusca, e o item sai fresco.
+    #
+    # Como ``local_date_from_utc``, é flag de **procedência**: o casamento não a lê (a
+    # candidatura e as duas corroborações seguem idênticas) e quem a lê é o alinhamento do nome
+    # na descoberta, que **recusa** escrever a partir de retrato congelado. A diferença em
+    # relação à data é que ali a degradação tem dois mecanismos compensatórios (janela de ±1 dia
+    # e corroboração obrigatória) e aqui o nome iria direto para ``events.name``, sem nenhum.
+    # Default ``False`` porque o congelado é a exceção.
+    from_frozen_snapshot: bool = False
+    # Texto do local, já composto (``UfcOfficialEvent.location_text``). O casamento **não** o lê
+    # -- quem o consome é a criação de evento (``ufc_official.event_sync``), que precisa dele
+    # para a linha nova não nascer com ``location`` nula. Opcional porque o casamento, que é o
+    # consumidor mais antigo deste item, não tem nada a ver com ele.
+    location: str | None = None
 
 
 @dataclass(frozen=True)

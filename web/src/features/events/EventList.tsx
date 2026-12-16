@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 
 import {
   AlertTriangle,
@@ -9,16 +9,19 @@ import {
 } from "lucide-react";
 import { Link } from "react-router";
 
-import type { EventOut } from "@/api/schema";
+import type { EventOut, EventSyncReportOut } from "@/api/schema";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { CatalogDiscoverPanel } from "@/features/events/CatalogDiscoverPanel";
+import { EventSyncButton } from "@/features/events/EventSyncButton";
+import { EventSyncReportNotice } from "@/features/events/EventSyncReportNotice";
 import { isAwaitingSync, todayIsoDate } from "@/features/events/syncStatus";
 import { formatIsoDate } from "@/lib/format";
 
 /**
  * Qual das duas listas de evento esta é. Controla **duas** coisas e nada mais:
- * a cópia do estado vazio e o marcador "aguardando sincronização" nas linhas de
- * `upcoming` cuja data já passou. Não decide modo de página nenhum.
+ * a cópia do estado vazio e a faixa de sincronização nas linhas de `upcoming`
+ * cuja data já passou. Não decide modo de página nenhum.
  */
 export type EventListVariant = "past" | "upcoming";
 
@@ -47,6 +50,11 @@ export function EventList({
   isError,
   today = todayIsoDate(),
 }: EventListProps) {
+  const [sincronizado, setSincronizado] = useState<{
+    report: EventSyncReportOut;
+    eventName: string;
+  } | null>(null);
+
   if (isPending) {
     return (
       <div
@@ -72,41 +80,78 @@ export function EventList({
     );
   }
 
-  if (events.length === 0) {
-    return variant === "upcoming" ? (
-      // Nunca bloco vazio e mudo: ausência de evento por vir é um fato sobre a
-      // sincronização do catálogo, não sobre o acervo — que tem 30 anos de UFC.
-      <StatusMessage
-        icon={<RefreshCcw className="size-6 text-belt-gold" />}
-        title="Catálogo dessincronizado"
-        description="Nenhum evento por vir no acervo. A ingestão do próximo card ainda não rodou."
-      />
-    ) : (
-      <StatusMessage
-        icon={<CalendarDays className="size-6 text-muted-foreground" />}
-        title="Nenhum evento encontrado"
-        description="Não há eventos realizados nesta parte do acervo."
-      />
-    );
-  }
-
   return (
-    <ul
-      aria-label={
-        variant === "past" ? "Eventos realizados" : "Próximos eventos"
-      }
-      className="grid gap-3"
-    >
-      {events.map((event) => (
-        <EventRow
-          key={event.id}
-          event={event}
-          awaitingSync={
-            variant === "upcoming" && isAwaitingSync(event.date, today)
+    <>
+      {/*
+        A varredura de catálogo vive acima da lista de "Próximos" e fora do ramo
+        de lista vazia: ela é a única ação possível para o evento por vir sem
+        identificador na fonte — que não tem botão de sincronizar, porque a data
+        não passou — e também é o que o estado vazio antes se limitava a
+        declarar.
+
+        É por SEÇÃO, nunca por linha: uma execução mapeia todos os pendentes da
+        janela, e dois gatilhos na mesma tela convidariam a duas varreduras
+        simultâneas de dezenas de requisições. Em "Realizados" não aparece:
+        aqueles eventos já foram sincronizados ou nunca precisarão.
+      */}
+      {variant === "upcoming" ? <CatalogDiscoverPanel /> : null}
+      {/* O relatório é ANCORADO AQUI, acima da lista e FORA do ramo de lista
+          vazia: no sucesso a linha migra para "Realizados" e o botão desmonta
+          junto, levando consigo qualquer aviso que vivesse dentro dele — e, se a
+          linha era a única da seção, a lista some inteira e o estado vazio
+          assume. O recibo precisa sobreviver às duas coisas, porque é ele que
+          declara o gasto de quota. */}
+      {sincronizado === null ? null : (
+        <div className="mb-3">
+          <EventSyncReportNotice
+            eventName={sincronizado.eventName}
+            report={sincronizado.report}
+          />
+        </div>
+      )}
+      {events.length === 0 ? (
+        <EmptyMessage variant={variant} />
+      ) : (
+        <ul
+          aria-label={
+            variant === "past" ? "Eventos realizados" : "Próximos eventos"
           }
-        />
-      ))}
-    </ul>
+          className="grid gap-3"
+        >
+          {events.map((event) => (
+            <EventRow
+              key={event.id}
+              event={event}
+              awaitingSync={
+                variant === "upcoming" && isAwaitingSync(event.date, today)
+              }
+              onSynced={(report) => {
+                setSincronizado({ report, eventName: event.name });
+              }}
+            />
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+/** Seção sem nenhum evento, com a cópia da variante. */
+function EmptyMessage({ variant }: { variant: EventListVariant }) {
+  return variant === "upcoming" ? (
+    // Nunca bloco vazio e mudo: ausência de evento por vir é um fato sobre a
+    // sincronização do catálogo, não sobre o acervo — que tem 30 anos de UFC.
+    <StatusMessage
+      icon={<RefreshCcw className="size-6 text-belt-gold" />}
+      title="Catálogo dessincronizado"
+      description="Nenhum evento por vir no acervo. A ingestão do próximo card ainda não rodou."
+    />
+  ) : (
+    <StatusMessage
+      icon={<CalendarDays className="size-6 text-muted-foreground" />}
+      title="Nenhum evento encontrado"
+      description="Não há eventos realizados nesta parte do acervo."
+    />
   );
 }
 
@@ -119,12 +164,14 @@ export function EventList({
 function EventRow({
   event,
   awaitingSync,
+  onSynced,
 }: {
   event: EventOut;
   awaitingSync: boolean;
+  onSynced: (report: EventSyncReportOut) => void;
 }) {
   return (
-    <li aria-label={event.name}>
+    <li aria-label={event.name} className="grid gap-1.5">
       <Link
         to={`/events/${String(event.id)}`}
         className="group block rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
@@ -150,7 +197,6 @@ function EventRow({
                   {event.location}
                 </span>
               ) : null}
-              {awaitingSync ? <AwaitingSyncMarker /> : null}
             </p>
           </div>
           <ChevronRight
@@ -159,22 +205,16 @@ function EventRow({
           />
         </Card>
       </Link>
+      {/*
+        A faixa de sincronização é IRMÃ do `<Link>`, dentro do mesmo `<li>`:
+        `<button>` dentro de `<a>` é HTML inválido, e o clique borbulharia para a
+        navegação. A faixa também não contém link nenhum, para a linha seguir
+        tendo um só.
+      */}
+      {awaitingSync ? (
+        <EventSyncButton eventId={event.id} onSynced={onSynced} />
+      ) : null}
     </li>
-  );
-}
-
-/**
- * O evento está em "Próximos" com a data já passada. Isso não é erro de tela: o
- * backend particiona pelo `status` da luta e o `gap_sync` é manual, então a
- * linha está dizendo que o resultado ainda não foi ingerido. Sem o marcador, uma
- * tabela de "Próximos" com datas passadas seria uma contradição muda.
- */
-function AwaitingSyncMarker() {
-  return (
-    <span className="inline-flex items-center gap-1 rounded-sm border border-belt-gold/40 px-1.5 py-0.5 font-display text-[0.6rem] font-semibold tracking-widest text-belt-gold">
-      <RefreshCcw aria-hidden="true" className="size-3" />
-      Aguardando sincronização
-    </span>
   );
 }
 
