@@ -1,0 +1,83 @@
+# CI da MMA Analytics Platform.
+# Roda os mesmos gates do desenvolvimento local: `make ci` (backend/ingestão/análise)
+# e `npm run ci` (SPA). O Makefile é o contrato -- este workflow só provê o ambiente.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (ruff, mypy, pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: devuser
+          POSTGRES_PASSWORD: devpass
+          # Banco de teste usado sob APP_ENV=test (ver mma_analytics/settings.py).
+          POSTGRES_DB: ufc_bum_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U devuser"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DB_HOST: localhost
+      DB_PORT: "5432"
+      DB_USER: devuser
+      DB_PASSWORD: devpass
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Instala uv e Python
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Instala dependências
+        run: uv sync --frozen
+
+      - name: make ci
+        run: make ci
+
+  frontend:
+    name: Frontend (eslint, prettier, tsc, vitest, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Instala dependências
+        run: npm ci
+
+      - name: npm run ci
+        run: npm run ci
