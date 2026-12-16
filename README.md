@@ -24,6 +24,7 @@ preditivo avaliado em **walk-forward** (prevê o card, ingere o resultado, mede,
 - [Como rodar](#como-rodar)
 - [Decisões de arquitetura (ADRs)](#decisões-de-arquitetura-adrs)
 - [Roadmap](#roadmap)
+- [Licença](#licença)
 
 ---
 
@@ -33,7 +34,7 @@ preditivo avaliado em **walk-forward** (prevê o card, ingere o resultado, mede,
 |---|---|
 | **Histórico** | UFC desde 1994 (UFC 1). No banco de desenvolvimento: ~2,8 mil lutadores, ~800 eventos, ~9 mil lutas |
 | **Granularidade** | Box-score **por lutador, por luta** e **por round**, nunca média de carreira |
-| **Ingestão** | Seed único (Kaggle) + sincronização incremental pós-evento, idempotente por chave natural |
+| **Ingestão** | Seed único (dataset histórico público) + sincronização incremental pós-evento, idempotente por chave natural |
 | **API** | FastAPI, `/api/v1`, contrato OpenAPI consumido pela SPA com tipos gerados |
 | **SPA** | React 19 + TypeScript (Vite, React Router v7, TanStack Query, Tailwind) |
 | **Preditivo** | scikit-learn (`HistGradientBoostingClassifier`), features *as-of* sem vazamento, avaliação walk-forward |
@@ -46,12 +47,9 @@ preditivo avaliado em **walk-forward** (prevê o card, ingere o resultado, mede,
 2. **Nada de vazamento temporal.** Uma feature para prever a luta de 2019 só pode enxergar
    o que existia antes dela. Por isso as médias de carreira que o dataset de origem oferece
    (todas calculadas num snapshot de 2025) estão **proibidas** como feature.
-3. **Medir antes de gastar.** A API incremental tem cota de 500 requisições por mês.
-   Toda execução contra ela exige confirmação explícita (`--confirmar-gasto-de-quota`), e o
-   que custa zero (re-materializar cache, backfill de CSV) vem sempre antes.
-4. **Falhar alto, nunca casar no escuro.** Ambiguidade de identidade (evento ou lutador)
+3. **Falhar alto, nunca casar no escuro.** Ambiguidade de identidade (evento ou lutador)
    aborta ou pula com aviso. Ninguém resolve isso por adivinhação.
-5. **Rastreabilidade.** Toda tabela tem a coluna `source`, que guarda a origem da *linha*.
+4. **Rastreabilidade.** Toda tabela tem a coluna `source`, que guarda a origem da *linha*.
 
 ---
 
@@ -60,9 +58,8 @@ preditivo avaliado em **walk-forward** (prevê o card, ingere o resultado, mede,
 ```mermaid
 flowchart LR
     subgraph Fontes
-        K[Kaggle<br/>CSV histórico 1994–2025]
+        K[Dataset histórico público<br/>CSV 1994–2025]
         O[API JSON oficial do UFC<br/>autoridade de desfecho e granular]
-        C[Cito API<br/>reserva, com cota]
     end
 
     subgraph Ingestão["ingestion/ (scripts Python)"]
@@ -82,7 +79,6 @@ flowchart LR
 
     K --> S --> DB
     O --> I
-    C -. com gate de cota .-> I
     I --> DB
     DB --> F --> DB
     DB --> T --> API
@@ -99,7 +95,7 @@ a API por REST puro.
 apps/            Apps de domínio (fighters, events, bouts, predictions, features)
                  models → selectors (leitura) → services → api (routers finos)
 mma_analytics/   App factory FastAPI, agregador /api/v1, sessão de banco, settings, SPA
-ingestion/       Seed Kaggle, sincronização (fonte oficial e Cito), entity resolution,
+ingestion/       Seed histórico, sincronização com a fonte oficial, entity resolution,
                  backfills e a pipeline de features
 analysis/        Dataset, treino, predição, métricas, walk-forward e ablações
 alembic/         Migrations (o schema nunca é alterado à mão)
@@ -183,9 +179,8 @@ para o confronto original continuam guardadas, mas não contaminam a medição d
 
 | Fonte | Papel | Custo |
 |---|---|---|
-| **Kaggle** `neelagiriaditya/ufc-datasets-1994-2025` | Seed histórico com box-score por canto | Zero, carga única |
+| **Dataset histórico público** (snapshot estático em CSV) | Seed histórico com box-score por canto | Zero, carga única |
 | **API JSON oficial do UFC** | Autoridade do desfecho, do canto e do granular round-a-round. Sincronização automática do catálogo | Zero |
-| **Cito API** | Reserva para enriquecimento, catálogo com identificadores de evento | 500 req/mês, com gate humano |
 
 **Não há web scraper**, por decisão explícita: HTML muda e parser quebra. Usar um snapshot
 estático já publicado não é manter scraper.
@@ -196,13 +191,9 @@ estático já publicado não é manter scraper.
   outra, às vezes com grafias diferentes entre fontes. A deduplicação usa nome normalizado,
   com a data de nascimento como desempate. Quando a ambiguidade persiste, a falha é alta.
 - **Canto fabricado antes de 2010.** Até março de 2010, o canto vermelho vence 100% das lutas
-  nas três fontes: o canto foi preenchido *a partir do resultado*. Usar esse dado como alvo
+  em todas as fontes: o canto foi preenchido *a partir do resultado*. Usar esse dado como alvo
   ensinaria o modelo a ler um rótulo falso. A medição e o corte estão na
   [ADR 0006](docs/system-design/adr/0006-canto-fabricado-no-kaggle-antes-de-2010.md).
-- **Identificador de evento.** O slug de Fight Night usa a data *local*, que pode diferir em
-  um dia da data UTC. Por isso o identificador é resolvido contra o catálogo real, casando
-  data e nome normalizado, e nunca derivado por regex
-  ([ADR 0005](docs/system-design/adr/0005-payload-completo-e-matching-catalogo-driven.md)).
 - **Idempotência.** Todo upsert é por chave natural (evento + par de lutadores). Rodar a
   mesma ingestão duas vezes não muda nenhuma contagem.
 
@@ -210,8 +201,7 @@ estático já publicado não é manter scraper.
 
 A API agenda, no próprio *lifespan*, uma sincronização do catálogo oficial (15 s depois de
 subir e, a partir daí, a cada 6 h, numa janela de 365 dias para trás). A SPA também dispara a
-sincronização quando a última execução está antiga. O passo automático usa **só a fonte
-oficial**. A Cito, que tem cota, continua atrás de uma ação explícita por evento.
+sincronização quando a última execução está antiga.
 
 ---
 
@@ -319,13 +309,10 @@ contrato que existe.
 uv sync                               # dependências
 cp .env.example .env                  # ajuste DB_* para o seu Postgres
 uv run alembic upgrade head           # schema
-uv run python -m ingestion.seed       # carga histórica (baixa o dataset via kagglehub)
+uv run python -m ingestion.seed       # carga histórica (baixa o dataset público)
 uv run python -m ingestion.features build --stage materialize   # cache de features
 uv run python -m analysis.train       # treina e persiste o modelo
 ```
-
-> O token da Cito (`CITO_API_TOKEN`) é **opcional**. A sincronização automática usa só a fonte
-> oficial, que é gratuita.
 
 ### API + SPA
 
@@ -391,4 +378,7 @@ preservado.
 
 ---
 
-*Os dados de lutas pertencem às respectivas fontes. O projeto não tem afiliação com o UFC.*
+## Licença
+
+O código está sob a licença [MIT](LICENSE). Este é um projeto independente, sem afiliação com
+o UFC.
